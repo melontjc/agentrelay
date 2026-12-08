@@ -1,0 +1,10 @@
+{
+  "project_id": "DEMO",
+  "repository_root": "/absolute/path/to/approved/synthetic-repository",
+  "task_dir": ".agent-workflow/tasks",
+  "task_id_prefix": "DEMO",
+  "roles": {
+    "implementer": "sol",
+    "reviewer": "neon"
+  }
+}
