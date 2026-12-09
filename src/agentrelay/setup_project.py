@@ -9,7 +9,15 @@ import shutil
 from ._fs import IS_WINDOWS, is_executable_file, is_reparse_or_symlink
 from .adapters import workspace_config, workspace_instructions
 from .projects import load_profile, revision
-from .protocol import PROJECT_ID, ROLE, Rejected, matches
+from .protocol import (
+    DEFAULT_DISCUSSION_ROUNDS,
+    MAX_DISCUSSION_ROUNDS,
+    MIN_DISCUSSION_ROUNDS,
+    PROJECT_ID,
+    ROLE,
+    Rejected,
+    matches,
+)
 
 DEFAULT_CODEX_PATH = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
 DEFAULT_AGY_PATH = Path.home() / ".local" / "bin" / "agy"
@@ -110,6 +118,8 @@ def setup_project(
     profile_out: Path | None = None,
     implementer: str = "sol",
     reviewer: str = "neon",
+    co_lead: str | None = "astra",
+    max_discussion_rounds: int = DEFAULT_DISCUSSION_ROUNDS,
     codex_bin: Path | None = None,
     agy_bin: Path | None = None,
     force: bool = False,
@@ -122,6 +132,17 @@ def setup_project(
         raise Rejected("invalid task prefix (use uppercase letters and digits, max 24 chars)")
     if not matches(ROLE, implementer) or not matches(ROLE, reviewer) or implementer == reviewer:
         raise Rejected("implementer and reviewer must be distinct valid role names")
+    if co_lead is not None:
+        if not matches(ROLE, co_lead) or co_lead in (implementer, reviewer):
+            raise Rejected("co_lead must be a distinct valid role name")
+    if (
+        isinstance(max_discussion_rounds, bool)
+        or not isinstance(max_discussion_rounds, int)
+        or not (MIN_DISCUSSION_ROUNDS <= max_discussion_rounds <= MAX_DISCUSSION_ROUNDS)
+    ):
+        raise Rejected(
+            f"max_discussion_rounds must be between {MIN_DISCUSSION_ROUNDS} and {MAX_DISCUSSION_ROUNDS}"
+        )
 
     try:
         resolved_repo = repo.expanduser().resolve(strict=True)
@@ -161,6 +182,18 @@ def setup_project(
                 "high": {"model": "gpt-6.2-sol", "effort": "high"},
             },
         }
+        if co_lead is not None:
+            runners[co_lead] = {
+                "kind": "codex",
+                "executable": str(codex_exe),
+                "timeout_seconds": 300,
+                "models": {
+                    "L": {"model": "gpt-6.2-astra", "effort": "medium"},
+                    "default": {"model": "gpt-6.2-astra", "effort": "medium"},
+                    "medium": {"model": "gpt-6.2-astra", "effort": "medium"},
+                    "high": {"model": "gpt-6.2-astra", "effort": "high"},
+                },
+            }
     if agy_exe is not None:
         runners[reviewer] = {
             "kind": "antigravity",
@@ -175,16 +208,22 @@ def setup_project(
             },
         }
 
+    roles_payload = {
+        "implementer": implementer,
+        "reviewer": reviewer,
+    }
+    if co_lead is not None:
+        roles_payload["co_lead"] = co_lead
+
     payload: dict = {
         "project_id": project_id,
         "repository_root": str(resolved_repo),
         "task_dir": ".agent-workflow/tasks",
         "task_id_prefix": task_prefix,
-        "roles": {
-            "implementer": implementer,
-            "reviewer": reviewer,
-        },
+        "roles": roles_payload,
     }
+    if co_lead is not None:
+        payload["max_discussion_rounds"] = max_discussion_rounds
     if runners:
         payload["runners"] = runners
 

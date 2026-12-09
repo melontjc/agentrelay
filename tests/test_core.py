@@ -197,9 +197,152 @@ class ProjectTaskTests(unittest.TestCase):
         pending = self.sol.submit_handoff("TASK-002", init["head_sha"], "only", "completed")
         self.assertEqual(pending["status"], "AWAITING_APPROVAL")
         self.assertIsNone(pending["reviewed_sha"])
+        self.assertNotIn(b"discussion_round", self.file.read_bytes())
         with self.assertRaises(Rejected):
             self.operator.initialize("TASK-003", "L", "review", "High-risk task")
         self.assertFalse(self.file.with_name("TASK-003.md").exists())
+
+    def _co_lead_controllers(self, name="GAMMA", max_rounds=3):
+        root = self.temp / name.lower()
+        root.mkdir()
+        git(root, "init", "-q", "-b", "main")
+        git(root, "commit", "-qm", "Synthetic co-lead base", "--allow-empty")
+        profile_path = self.temp / f"{name.lower()}.json"
+        profile_path.write_text(
+            json.dumps({
+                "project_id": name,
+                "repository_root": str(root),
+                "task_dir": ".agent-workflow/tasks",
+                "task_id_prefix": "TASK",
+                "roles": {"implementer": "sol", "reviewer": "neon", "co_lead": "astra"},
+                "max_discussion_rounds": max_rounds,
+            }),
+            encoding="utf-8",
+        )
+        profile = load_profile(profile_path)
+        return (
+            profile,
+            profile_path,
+            Controller(profile),
+            Controller(profile, "neon"),
+            Controller(profile, "astra"),
+            Controller(profile, "sol"),
+        )
+
+    def test_discuss_consensus_roundtrip_and_decision_validation(self):
+        profile, _, operator, neon, astra, sol = self._co_lead_controllers("GAMMA", max_rounds=3)
+        task = operator.initialize("TASK-010", "L", "discuss", "High-risk migration plan")
+        sha = task["head_sha"]
+        self.assertEqual(task["status"], "DISCUSS_LEAD")
+        self.assertEqual(task["owner"], "neon")
+        self.assertEqual(task["discussion_round"], 1)
+        self.assertEqual(task["max_discussion_rounds"], 3)
+        self.assertIsNone(task["plan_agreed_sha"])
+
+        # decision is disallowed outside DISCUSS_CO_LEAD.
+        with self.assertRaises(Rejected):
+            neon.submit_handoff("TASK-010", sha, "n-bad", "draft", decision="agree")
+
+        r1_lead = neon.submit_handoff("TASK-010", sha, "n1", "Round 1 architecture draft")
+        self.assertEqual(r1_lead["status"], "DISCUSS_CO_LEAD")
+        self.assertEqual(r1_lead["owner"], "astra")
+        self.assertIsNone(r1_lead["plan_agreed_sha"])
+
+        # DISCUSS_CO_LEAD requires valid decision.
+        with self.assertRaises(Rejected):
+            astra.submit_handoff("TASK-010", sha, "a-missing", "missing decision")
+        with self.assertRaises(Rejected):
+            astra.submit_handoff("TASK-010", sha, "a-invalid", "bad decision", decision="maybe")
+
+        r1_co = astra.submit_handoff("TASK-010", sha, "a1", "Add rollback guard", decision="revise")
+        self.assertEqual(r1_co["status"], "DISCUSS_LEAD")
+        self.assertEqual(r1_co["owner"], "neon")
+        self.assertEqual(r1_co["discussion_round"], 2)
+        self.assertIsNone(r1_co["plan_agreed_sha"])
+
+        # Idempotent retry preserves decision, while changing decision with same request_id conflicts.
+        dup = astra.submit_handoff("TASK-010", sha, "a1", "Add rollback guard", decision="revise")
+        self.assertTrue(dup["duplicate"])
+        with self.assertRaises(Rejected):
+            astra.submit_handoff("TASK-010", sha, "a1", "Add rollback guard", decision="agree")
+
+        neon.submit_handoff("TASK-010", sha, "n2", "Round 2 draft with rollback guard")
+        agreed = astra.submit_handoff("TASK-010", sha, "a2", "Co-signed", decision="agree")
+        self.assertEqual(agreed["status"], "PLAN_HANDOFF")
+        self.assertEqual(agreed["owner"], "neon")
+        self.assertEqual(agreed["discussion_round"], 2)
+        self.assertEqual(agreed["plan_agreed_sha"], sha)
+
+        handed = neon.submit_handoff("TASK-010", sha, "n3", "6-part blueprint for sol")
+        self.assertEqual(handed["status"], "IMPLEMENT")
+        self.assertEqual(handed["owner"], "sol")
+
+        impl = sol.submit_handoff("TASK-010", sha, "s1", "Implemented per blueprint")
+        self.assertEqual(impl["status"], "REVIEW")
+        self.assertEqual(impl["owner"], "neon")
+
+        pending = neon.submit_handoff("TASK-010", sha, "n4", "Verified diff against co-signed plan")
+        self.assertEqual(pending["status"], "AWAITING_APPROVAL")
+        self.assertEqual(pending["reviewed_sha"], sha)
+        self.assertEqual(pending["plan_agreed_sha"], sha)
+        self.assertEqual(operator.approve("TASK-010")["status"], "CLOSED")
+
+    def test_discuss_deadlock_escalation_and_operator_resolution(self):
+        _, _, operator, neon, astra, _ = self._co_lead_controllers("DELTA", max_rounds=2)
+        task = operator.initialize("TASK-011", "L", "discuss", "Contested schema change")
+        sha = task["head_sha"]
+
+        neon.submit_handoff("TASK-011", sha, "n1", "Round 1")
+        astra.submit_handoff("TASK-011", sha, "a1", "Counterexample 1", decision="revise")
+        neon.submit_handoff("TASK-011", sha, "n2", "Round 2")
+        deadlock = astra.submit_handoff("TASK-011", sha, "a2", "Still blocked", decision="revise")
+
+        self.assertEqual(deadlock["status"], "AWAITING_DECISION")
+        self.assertIsNone(deadlock["owner"])
+        self.assertEqual(deadlock["next_action"], "resolve_plan_manually")
+        self.assertIsNone(deadlock["plan_agreed_sha"])
+
+        with self.assertRaises(Rejected):
+            neon.fetch_task("TASK-011")
+        with self.assertRaises(Rejected):
+            neon.resolve_discussion("TASK-011", "Unauthorized")
+
+        resolved = operator.resolve_discussion("TASK-011", "User selected option B with strict lock.")
+        self.assertEqual(resolved["status"], "PLAN_HANDOFF")
+        self.assertEqual(resolved["owner"], "neon")
+        self.assertEqual(resolved["plan_agreed_sha"], sha)
+
+    def test_discuss_rebind_head_and_validation_guards(self):
+        profile, profile_path, operator, neon, astra, _ = self._co_lead_controllers("EPSILON", max_rounds=1)
+        task = operator.initialize("TASK-012", "L", "discuss", "Rebind test")
+        sha = task["head_sha"]
+        neon.submit_handoff("TASK-012", sha, "n1", "Round 1")
+        astra.submit_handoff("TASK-012", sha, "a1", "Escalate", decision="revise")
+        self.assertEqual(operator.status("TASK-012")["status"], "AWAITING_DECISION")
+
+        git(profile.repository_root, "commit", "-qm", "New base commit", "--allow-empty")
+        rebound = operator.rebind_head("TASK-012")
+        self.assertEqual(rebound["status"], "DISCUSS_LEAD")
+        self.assertEqual(rebound["owner"], "neon")
+        self.assertEqual(rebound["discussion_round"], 1)
+        self.assertIsNone(rebound["plan_agreed_sha"])
+        self.assertIsNone(rebound["reviewed_sha"])
+
+        # Profile without co_lead rejects L/discuss.
+        with self.assertRaises(Rejected):
+            self.operator.initialize("TASK-013", "L", "discuss", "No co_lead")
+        # max_discussion_rounds rejected on S/M or out of bounds.
+        with self.assertRaises(Rejected):
+            operator.initialize("TASK-014", "M", "review", "Bad rounds", max_discussion_rounds=2)
+        for bad_rounds in (0, 6, True):
+            with self.assertRaises(Rejected):
+                operator.initialize("TASK-015", "L", "discuss", "Bad rounds", max_discussion_rounds=bad_rounds)
+
+        bad_profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        bad_profile["roles"]["co_lead"] = "sol"
+        profile_path.write_text(json.dumps(bad_profile), encoding="utf-8")
+        with self.assertRaises(Rejected):
+            load_profile(profile_path)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ AgentRelay 让 **OpenAI Codex** 与 **Google Antigravity（`agy`）** 在同一�
 
 - **项目强绑定与防漂移**：每个任务严格绑定项目配置、当前 Git 分支与 `HEAD` 提交 SHA；若工作区分支或提交发生变化，自动拒绝过期交接，必须由本地操作者显式执行 `rebind-head` 后重开。
 - **双端分工与确认门控派单**：
-  - 默认以 **Antigravity（`neon`）** 作为主管/审查方，**Codex（`sol`）** 作为实现/执行方；
+  - 默认以 **Antigravity（`neon`）** 作为主管/审查方，**Codex（`sol`）** 作为实现/执行方；在 L 级高风险任务中，引入 **`gpt-6.2-astra`（`astra`）** 作为与 `neon` 同等地位的联合技术主管（`co_lead`），在只读沙盒中共同讨论并共签方案后再由 `neon` 派单 `sol` 施工；
   - 支持通过 `agentrelay dispatch <TASK_ID>` 在用户确认后一键拉起另一端官方 CLI 完成单阶段施工或审查；
   - 每次 `dispatch` 自动注入 `AGENTRELAY_DISPATCH_DEPTH=1`（禁止递归套娃派单）、单任务互斥文件锁、独立日志隔离（`.agent-workflow/logs/`）以及超时进程树清理。
 - **最小权限作用域 MCP**：非交互派单期间，两端 CLI 仅被授予 `workflow-mcp` 的 `fetch_task` 与 `submit_handoff` 两个工具权限，不放大全局环境权限。
@@ -30,6 +30,7 @@ AgentRelay 让 **OpenAI Codex** 与 **Google Antigravity（`agy`）** 在同一�
 | `S / solo` | 明确的小型单人任务 | `IMPLEMENT` → `AWAITING_APPROVAL` → `CLOSED` |
 | `M / solo` | 常规单角色直通任务 | `IMPLEMENT` → `AWAITING_APPROVAL` → `CLOSED` |
 | `M / review` | 标准双端分工与交叉审查 | `PROPOSE` (`sol`) → `REVIEW` (`neon`) → `FINALIZE` (`sol`) → `AWAITING_APPROVAL` → `CLOSED` |
+| `L / discuss` | 高风险双主管方案讨论与共签 | `DISCUSS_LEAD` (`neon`) ↔ `DISCUSS_CO_LEAD` (`astra`, 上限 1～5 轮，默认 3 轮；达上限暂停为 `AWAITING_DECISION` 由 `resolve-discussion` 裁决) → `PLAN_HANDOFF` (`neon`) → `IMPLEMENT` (`sol`) → `REVIEW` (`neon`) → `AWAITING_APPROVAL` → `CLOSED` |
 
 > **人工闭环原则**：Agent 只能通过 `submit_handoff` 推进阶段；任务到达 `AWAITING_APPROVAL` 后，必须由本地开发者检查改动并手动执行 `approve` 关闭任务。
 
@@ -93,9 +94,10 @@ agentrelay --profile ~/.agentrelay/profiles/myproj.json dispatch MYPROJ-001 --dr
 agentrelay --profile ~/.agentrelay/profiles/myproj.json dispatch MYPROJ-001
 ```
 
-4. **代码变更重绑与最终人工审批关闭**：
+4. **分歧裁决（仅 L 级达轮次上限时）、代码变更重绑与最终人工审批关闭**：
 
 ```sh
+agentrelay --profile ~/.agentrelay/profiles/myproj.json resolve-discussion MYPROJ-001 --note "采纳方案 B"
 agentrelay --profile ~/.agentrelay/profiles/myproj.json rebind-head MYPROJ-001
 agentrelay --profile ~/.agentrelay/profiles/myproj.json approve MYPROJ-001
 ```

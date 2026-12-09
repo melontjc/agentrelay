@@ -5,6 +5,8 @@
   "task_id_prefix": "DEMO",
   "roles": {
     "implementer": "sol",
-    "reviewer": "neon"
-  }
+    "reviewer": "neon",
+    "co_lead": "astra"
+  },
+  "max_discussion_rounds": 3
 }

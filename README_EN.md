@@ -12,7 +12,7 @@ AgentRelay gives **OpenAI Codex** and **Google Antigravity (`agy`)** a single, a
 
 - **Git-Bound & Drift-Safe**: Every handoff verifies the configured repository root, branch, and `HEAD` commit SHA. If the branch or `HEAD` moves, stale handoffs are rejected until the local operator explicitly runs `rebind-head`.
 - **Confirmation-Gated Bidirectional Dispatch**:
-  - Pairs an implementer role (`sol` / Codex) and a reviewer/manager role (`neon` / Antigravity);
+  - Pairs an implementer role (`sol` / Codex) and a reviewer/manager role (`neon` / Antigravity); for Level-L high-risk tasks, pairs `neon` with an equal-status co-lead (`astra` / `gpt-6.2-astra`) in a read-only sandbox for bounded plan discussion and co-signing before `neon` dispatches `sol`;
   - Runs `agentrelay dispatch <TASK_ID>` to invoke the active owner's official CLI non-interactively for a single stage after user confirmation;
   - Enforces anti-recursion (`AGENTRELAY_DISPATCH_DEPTH=1`), per-task exclusive dispatch file locks, isolated log capture (`.agent-workflow/logs/`), and timeout process-tree cleanup.
 - **Least-Privilege Scoped MCP**: Non-interactive dispatch scopes CLI permissions strictly to `workflow-mcp` (`fetch_task` and `submit_handoff`) without modifying global user configs or trusting arbitrary repos.
@@ -28,6 +28,7 @@ AgentRelay gives **OpenAI Codex** and **Google Antigravity (`agy`)** a single, a
 | `S / solo` | Small single-owner task | `IMPLEMENT` → `AWAITING_APPROVAL` → `CLOSED` |
 | `M / solo` | Standard single-owner flow | `IMPLEMENT` → `AWAITING_APPROVAL` → `CLOSED` |
 | `M / review` | Proposal, cross-review, and finalization | `PROPOSE` (`sol`) → `REVIEW` (`neon`) → `FINALIZE` (`sol`) → `AWAITING_APPROVAL` → `CLOSED` |
+| `L / discuss` | High-risk co-lead plan discussion & co-sign | `DISCUSS_LEAD` (`neon`) ↔ `DISCUSS_CO_LEAD` (`astra`, 1–5 rounds, default 3; deadlock escalates to `AWAITING_DECISION` for `resolve-discussion`) → `PLAN_HANDOFF` (`neon`) → `IMPLEMENT` (`sol`) → `REVIEW` (`neon`) → `AWAITING_APPROVAL` → `CLOSED` |
 
 > Agents can only advance stages via `submit_handoff`. Reaching `CLOSED` requires the local operator to review changes and run `agentrelay ... approve <TASK_ID>`.
 
@@ -91,9 +92,10 @@ agentrelay --profile ~/.agentrelay/profiles/myproj.json dispatch MYPROJ-001 --dr
 agentrelay --profile ~/.agentrelay/profiles/myproj.json dispatch MYPROJ-001
 ```
 
-4. **Rebind after new commits or approve to close**:
+4. **Resolve deadlocked Level-L discussions (if needed), rebind after new commits, or approve to close**:
 
 ```sh
+agentrelay --profile ~/.agentrelay/profiles/myproj.json resolve-discussion MYPROJ-001 --note "Adopt option B"
 agentrelay --profile ~/.agentrelay/profiles/myproj.json rebind-head MYPROJ-001
 agentrelay --profile ~/.agentrelay/profiles/myproj.json approve MYPROJ-001
 ```

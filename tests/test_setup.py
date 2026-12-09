@@ -55,7 +55,7 @@ class SetupProjectTests(unittest.TestCase):
             agy_bin=self.agy,
         )
         self.assertEqual(result["project_id"], "LL")
-        self.assertEqual(result["detected_runners"], ["neon", "sol"])
+        self.assertEqual(result["detected_runners"], ["astra", "neon", "sol"])
         self.assertEqual(
             result["files"],
             {
@@ -73,15 +73,25 @@ class SetupProjectTests(unittest.TestCase):
         self.assertIn(str(self.profile_out), agents_text)
 
         profile = load_profile(self.profile_out)
+        self.assertEqual(profile.co_lead, "astra")
+        self.assertEqual(profile.max_discussion_rounds, 3)
         self.assertEqual(profile.runner_for("sol").executable, self.codex)
+        self.assertEqual(profile.runner_for("astra").executable, self.codex)
         self.assertEqual(profile.runner_for("neon").executable, self.agy)
         self.assertEqual(profile.runner_for("sol").model_for("M").label(), "gpt-6.2-sol (medium)")
         self.assertEqual(profile.runner_for("sol").model_for("L").label(), "gpt-6.2-sol (high)")
+        self.assertEqual(profile.runner_for("astra").model_for("L").label(), "gpt-6.2-astra (medium)")
+        self.assertEqual(profile.runner_for("astra").model_for("L", tier="high").label(), "gpt-6.2-astra (high)")
         self.assertEqual(profile.runner_for("neon").model_for("M").label(), "gemini-4-neon-medium")
         self.assertEqual(profile.runner_for("neon").model_for("L").label(), "gemini-4-neon-high")
         task = Controller(profile).initialize("LL-001", "M", "review", "Synthetic onboarding test.")
         self.assertEqual(task["status"], "PROPOSE")
         self.assertEqual(task["owner"], "sol")
+        discuss_task = Controller(profile).initialize("LL-002", "L", "discuss", "High-risk onboarding test.")
+        self.assertEqual(discuss_task["status"], "DISCUSS_LEAD")
+        self.assertEqual(discuss_task["owner"], "neon")
+        self.assertEqual(discuss_task["discussion_round"], 1)
+        self.assertEqual(discuss_task["max_discussion_rounds"], 3)
 
     def test_setup_preserves_existing_agents_md_and_refuses_overwrite_without_force(self):
         agents_md = self.repo / "AGENTS.md"

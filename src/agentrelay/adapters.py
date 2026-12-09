@@ -34,11 +34,16 @@ def workspace_config(client, profile_path, profile, role):
 def workspace_instructions(profile_path, profile):
     """Render ready-to-paste AGENTS.md rules for manager-worker dispatch-first flow and backup handoff."""
     resolved = str(profile_path.resolve())
+    max_rounds = profile.max_discussion_rounds
+    co_lead = profile.co_lead or "astra"
     return (
         f"# AgentRelay 协作规则（{profile.project_id}）\n\n"
         f"- 项目标识：`{profile.project_id}`（配置文件：`{resolved}`）\n"
-        "- 角色分工：**Antigravity 为主管 / 大脑（Manager）**，负责需求理解、风险定级、代码侦察、方案拍板、编写 6 段确定性施工图、主动调度派单与代码审查；"
-        "**Codex 为执行员工（Worker）**，负责严格按施工图落地编码、补写单测、同步规范文档与定向验证。\n"
+        "- 角色分工：\n"
+        "  - **Neon（Antigravity）与 Astra（`gpt-6.2-astra`，Codex）为同等地位的技术主管负责人（Co-Leads）**："
+        "在 L 级高风险任务中共同对方案质量与项目产出负责；其中 **Neon** 负责主控台需求沟通、方案起草/收敛、派单调度与完工复核，"
+        f"**Astra（`{co_lead}`）** 负责 L 级独立架构挑战、风险把关与方案共签（仅在只读沙盒中审阅代码，不直接改代码）。\n"
+        "  - **Sol（`gpt-6.2-sol`，Codex）为执行员工（Worker）**：听从主管安排，严格按确定性 6 段施工图落地编码、补写单测、同步规范文档与定向验证。\n"
         "- 默认模式：**「主管拍板 + 优先派单 Codex 施工（Dispatch-First）」**。在保证质量、安全与产出可控的前提下，优先将可规格化、可验证的施工任务派给 Codex 以用足其额度；"
         "`.agent-workflow/HANDOFF.md` 降级为备用手工交班路径（仅在 Codex 额度耗尽/故障或需人工切窗交互时使用）。\n\n"
         "## 1. 日常开发（先定级与派单裁决，再动手）\n\n"
@@ -47,7 +52,13 @@ def workspace_instructions(profile_path, profile):
         "- **优先派单给 Codex（默认路径）**：\n"
         "  - **M 级（常规功能与重构）**：多文件实现、核心逻辑调整、状态流转、单测补齐、文档同步 → 主管完成侦察与方案拍板，用户确认后默认派单 Codex 施工。\n"
         "  - **规格清晰的 S 级（明确小改）**：目标清晰、文件白名单明确、不依赖现场高频目视调优的独立改动（明确 Bug 修复、单测补充、文案/规则/文档整理）→ 同样优先派单 Codex 施工。\n"
-        "  - **L 级（高风险核心区）**：数据库迁移、认证授权、隐私安全、不可逆操作、核心业务规则 → 主管先只写完整方案不改代码；用户确认后拆分为带严格白名单与验收红线的确定性子任务，分步派单 Codex 落地，每步由主管逐行复核 `git diff` 与验证证据。\n"
+        f"  - **L 级（高风险核心区，双主管方案讨论 + 共签后派单）**：数据库迁移、认证授权、隐私安全、不可逆操作、核心业务规则 → "
+        f"先建立 `L / discuss` 任务（默认讨论上限 `{max_rounds}` 轮，可配置 1～5 轮）开展 **Neon ↔ Astra（`gpt-6.2-astra`）方案讨论**：\n"
+        "    1. `DISCUSS_LEAD`（Neon 起草/修订技术方案）↔ `DISCUSS_CO_LEAD`（`dispatch` 派发 Astra 以只读沙盒独立挑战与评审，提交 `decision='agree'` 或 `'revise'`）；\n"
+        f"    2. 若在 `{max_rounds}` 轮内达成共识（`decision='agree'`），锁定 `plan_agreed_sha` 进入 `PLAN_HANDOFF`；若达轮次上限仍未达成共识，任务暂停为 `AWAITING_DECISION`，"
+        f"立即停止并升级交由用户裁决（`agentrelay --profile {resolved} resolve-discussion <TASK_ID> --note \"...\"`）；\n"
+        "    3. 共签方案呈报用户确认后，由 **Neon** 将定稿方案转为 6 段确定性施工图提交 `PLAN_HANDOFF`，再由 **Neon** 执行 `dispatch` 派单给 **Sol（`gpt-6.2-sol`）** 施工（`IMPLEMENT`）；\n"
+        "    4. Sol 完工后，由 **Neon** 对照共签方案逐行复核 `git diff` 与验证证据（`REVIEW`），确认无误后进入 `AWAITING_APPROVAL` 等待用户最终 `approve`。\n"
         "  - **批量/机械/回归类工作**：批量补单测、样板迁移、多处字段对齐与规范清理 → 优先派单 Codex。\n"
         "- **仅在以下边界由主管直连（不硬派，防止返工或负收益）**：\n"
         "  - **极微改动（约 1～5 行）**：改拼写、调单个常量，或审查 Codex 产物时顺手修 1 行笔误。\n"

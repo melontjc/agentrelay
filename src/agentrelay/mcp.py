@@ -34,9 +34,19 @@ def main():
         return controller.fetch_task(task_id)
 
     @app.tool()
-    def submit_handoff(task_id: str, head_sha: str, request_id: str, result: str) -> dict:
-        """Submit this phase's result for the bound project and role."""
-        return controller.submit_handoff(task_id, head_sha, request_id, result)
+    def submit_handoff(
+        task_id: str,
+        head_sha: str,
+        request_id: str,
+        result: str,
+        decision: str | None = None,
+    ) -> dict:
+        """Submit this phase's result for the bound project and role.
+
+        In DISCUSS_CO_LEAD, pass decision='agree' to co-sign the plan or
+        decision='revise' to request changes.
+        """
+        return controller.submit_handoff(task_id, head_sha, request_id, result, decision=decision)
 
     app.run(transport="stdio")
 

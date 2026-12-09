@@ -9,7 +9,18 @@ import re
 import subprocess
 
 from ._fs import is_executable_file, is_reparse_or_symlink, verify_root_identity
-from .protocol import GIT_SHA, PROJECT_ID, ROLE, STAGE_ROLE, Rejected, matches, unique_object
+from .protocol import (
+    DEFAULT_DISCUSSION_ROUNDS,
+    GIT_SHA,
+    MAX_DISCUSSION_ROUNDS,
+    MIN_DISCUSSION_ROUNDS,
+    PROJECT_ID,
+    ROLE,
+    STAGE_ROLE,
+    Rejected,
+    matches,
+    unique_object,
+)
 
 MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ALLOWED_MODEL_KEYS = {"S", "M", "L", "default", "medium", "high"}
@@ -55,12 +66,24 @@ class Profile:
     root_identity: tuple[int, int]
     runners: tuple[tuple[str, Runner], ...] = ()
     profile_path: Path | None = None
+    co_lead: str | None = None
+    max_discussion_rounds: int = DEFAULT_DISCUSSION_ROUNDS
+
+    def configured_roles(self) -> tuple[str, ...]:
+        roles = [self.implementer, self.reviewer]
+        if self.co_lead is not None:
+            roles.append(self.co_lead)
+        return tuple(roles)
 
     def stage_owner(self, stage):
-        return getattr(self, STAGE_ROLE[stage])
+        role_kind = STAGE_ROLE[stage]
+        owner = getattr(self, role_kind)
+        if owner is None:
+            raise Rejected(f"{role_kind} role is not configured for this project")
+        return owner
 
     def accepts_role(self, role):
-        return role in (self.implementer, self.reviewer)
+        return role in self.configured_roles()
 
     def runner_for(self, role: str) -> Runner:
         for name, runner in self.runners:
@@ -141,7 +164,7 @@ def load_profile(path: Path) -> Profile:
     except (OSError, ValueError, RecursionError) as exc:
         raise Rejected("could not load project profile") from exc
     required = {"project_id", "repository_root", "task_dir", "task_id_prefix", "roles"}
-    optional = {"runners"}
+    optional = {"runners", "max_discussion_rounds"}
     if not isinstance(values, dict):
         raise Rejected("unexpected or missing project profile fields")
     keys = set(values)
@@ -173,13 +196,38 @@ def load_profile(path: Path) -> Profile:
     if PurePosixPath(task_dir).is_absolute() or any(part.casefold() in ("", ".", "..", ".git") for part in parts):
         raise Rejected("task directory must stay inside the project")
     roles = values["roles"]
-    if not isinstance(roles, dict) or set(roles) != {"implementer", "reviewer"}:
+    if (
+        not isinstance(roles, dict)
+        or not {"implementer", "reviewer"}.issubset(roles)
+        or not set(roles).issubset({"implementer", "reviewer", "co_lead"})
+    ):
         raise Rejected("invalid project roles")
-    if not all(matches(ROLE, name) for name in roles.values()) or roles["implementer"] == roles["reviewer"]:
+    role_values = list(roles.values())
+    if not all(matches(ROLE, name) for name in role_values) or len(role_values) != len(set(role_values)):
         raise Rejected("project roles must be distinct valid identifiers")
-    runners = _parse_runners(values["runners"], tuple(roles.values())) if "runners" in values else ()
-    return Profile(project_id, root, parts, prefix, roles["implementer"], roles["reviewer"],
-                   (token.st_dev, token.st_ino), runners, profile_path=path.resolve())
+    max_rounds = values.get("max_discussion_rounds", DEFAULT_DISCUSSION_ROUNDS)
+    if (
+        isinstance(max_rounds, bool)
+        or not isinstance(max_rounds, int)
+        or not (MIN_DISCUSSION_ROUNDS <= max_rounds <= MAX_DISCUSSION_ROUNDS)
+    ):
+        raise Rejected(
+            f"max_discussion_rounds must be an integer between {MIN_DISCUSSION_ROUNDS} and {MAX_DISCUSSION_ROUNDS}"
+        )
+    runners = _parse_runners(values["runners"], tuple(role_values)) if "runners" in values else ()
+    return Profile(
+        project_id,
+        root,
+        parts,
+        prefix,
+        roles["implementer"],
+        roles["reviewer"],
+        (token.st_dev, token.st_ino),
+        runners,
+        profile_path=path.resolve(),
+        co_lead=roles.get("co_lead"),
+        max_discussion_rounds=max_rounds,
+    )
 
 
 def _git(profile: Profile, *args):

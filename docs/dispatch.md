@@ -14,8 +14,10 @@ AgentRelay 可以通过 `dispatch` 子命令在用户确认后自动唤起另一
   "task_id_prefix": "DEMO",
   "roles": {
     "implementer": "sol",
-    "reviewer": "neon"
+    "reviewer": "neon",
+    "co_lead": "astra"
   },
+  "max_discussion_rounds": 3,
   "runners": {
     "sol": {
       "kind": "codex",
@@ -28,6 +30,18 @@ AgentRelay 可以通过 `dispatch` 子命令在用户确认后自动唤起另一
         "L": {"model": "gpt-6.2-sol", "effort": "high"},
         "medium": {"model": "gpt-6.2-sol", "effort": "medium"},
         "high": {"model": "gpt-6.2-sol", "effort": "high"}
+      }
+    },
+    "astra": {
+      "kind": "codex",
+      "executable": "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+      "extra_args": [],
+      "timeout_seconds": 300,
+      "models": {
+        "L": {"model": "gpt-6.2-astra", "effort": "medium"},
+        "default": {"model": "gpt-6.2-astra", "effort": "medium"},
+        "medium": {"model": "gpt-6.2-astra", "effort": "medium"},
+        "high": {"model": "gpt-6.2-astra", "effort": "high"}
       }
     },
     "neon": {
@@ -69,7 +83,13 @@ agentrelay --profile /absolute/path/to/profile.json workspace-rules
 agentrelay --profile /absolute/path/to/profile.json dispatch DEMO-001
 ```
 
-可用 `--dry-run` 预检将要派发的角色、命令和 `request_id`，用 `--tier medium|high` 临时覆盖模型档位（未指定时按任务等级 `S`/`M`/`L` 自动匹配 `models`），或用 `--timeout` 覆盖单次超时秒数。任务到达 `AWAITING_APPROVAL` 或 `CLOSED` 后，`dispatch` 会拒绝继续派单，仍由本地操作者执行 `approve` 关闭。
+可用 `--dry-run` 预检将要派发的角色、命令和 `request_id`，用 `--tier medium|high` 临时覆盖模型档位（未指定时按任务等级 `S`/`M`/`L` 自动匹配 `models`），或用 `--timeout` 覆盖单次超时秒数。任务到达 `AWAITING_DECISION`、`AWAITING_APPROVAL` 或 `CLOSED` 后，`dispatch` 会拒绝继续派单：`AWAITING_DECISION` 需由操作者运行 `resolve-discussion` 裁决后才能进入 `PLAN_HANDOFF`，`AWAITING_APPROVAL` 仍由本地操作者执行 `approve` 关闭。
+
+## L 级双主管方案讨论隔离
+
+当任务处于 `DISCUSS_CO_LEAD` 阶段派发 `astra`（`gpt-6.2-astra`）时，`dispatch` 会自动：
+1. 为 `codex exec` 注入 `-s read-only`，确保方案讨论阶段绝不修改工作区文件；
+2. 通过 `-c mcp_servers.workflow-mcp.args=...` 将 `workflow-mcp` 的 `--role` 临时绑定为 `astra`（无需改动 `.codex/config.toml` 默认的 `sol` 身份）。
 
 ## 安全护栏
 

@@ -20,7 +20,7 @@ from ._fs import (
     verify_root_identity,
 )
 from .projects import ModelSpec, Profile, Runner
-from .protocol import TERMINAL, Rejected
+from .protocol import DISCUSS_STAGES, OPERATOR_GATED, Rejected
 from .store import TaskStore, verify_regular
 
 DISPATCH_DEPTH_ENV = "AGENTRELAY_DISPATCH_DEPTH"
@@ -34,8 +34,50 @@ AGY_SCOPED_SETTINGS = (
 )
 
 
-def build_prompt(task_id: str, status: str, role: str, head_sha: str, request_id: str) -> str:
+def build_prompt(
+    task_id: str,
+    status: str,
+    role: str,
+    head_sha: str,
+    request_id: str,
+    *,
+    discussion_round: int | None = None,
+    max_discussion_rounds: int | None = None,
+) -> str:
     """Build a concise, stage-scoped prompt with strict execution discipline for the target role."""
+    if status == "DISCUSS_LEAD":
+        return (
+            f"You are acting as Technical Lead role '{role}' for Level-L AgentRelay task '{task_id}' "
+            f"at stage '{status}' (discussion round {discussion_round}/{max_discussion_rounds}). "
+            f"Use workflow-mcp `fetch_task` with task_id='{task_id}' to read the task brief and any prior co-lead feedback. "
+            f"Perform read-only reconnaissance only—do NOT modify project files or run mutating commands. "
+            f"Draft or refine a complete technical plan (architecture, file whitelist, risks, rollback, and verification plan) "
+            f"and submit it via `submit_handoff` with task_id='{task_id}', head_sha='{head_sha}', "
+            f"and request_id='{request_id}' (without setting `decision`). Do NOT dispatch or trigger any subsequent handoff."
+        )
+    if status == "DISCUSS_CO_LEAD":
+        return (
+            f"You are acting as equal-status Co-Lead Technical Lead role '{role}' for Level-L AgentRelay task '{task_id}' "
+            f"at stage '{status}' (discussion round {discussion_round}/{max_discussion_rounds}). "
+            f"Both Technical Leads share joint accountability for the quality and safety of the final deliverable. "
+            f"Use workflow-mcp `fetch_task` with task_id='{task_id}' to read the task brief and the lead's proposal. "
+            f"Perform read-only code inspection only—do NOT modify any project files. "
+            f"Critically evaluate architecture, security, data/migration risks, edge cases, and verification gaps. "
+            f"Submit your review via `submit_handoff` with task_id='{task_id}', head_sha='{head_sha}', "
+            f"request_id='{request_id}', and an explicit `decision`: pass decision='agree' to co-sign the plan, "
+            f"or decision='revise' with concrete counterexamples/required changes (note: on the final round "
+            f"{discussion_round}/{max_discussion_rounds}, decision='revise' pauses and escalates to the user). "
+            f"Do NOT dispatch or trigger any subsequent handoff."
+        )
+    if status == "PLAN_HANDOFF":
+        return (
+            f"You are acting as Technical Lead role '{role}' for Level-L AgentRelay task '{task_id}' "
+            f"at stage '{status}'. The co-leads have agreed on the plan. "
+            f"Use workflow-mcp `fetch_task` with task_id='{task_id}' to read the co-signed plan. "
+            f"Do NOT modify project files—compile the co-signed plan into a deterministic 6-part execution blueprint "
+            f"for the worker and submit it via `submit_handoff` with task_id='{task_id}', head_sha='{head_sha}', "
+            f"and request_id='{request_id}'. Do NOT dispatch or trigger any subsequent handoff."
+        )
     return (
         f"You are acting as role '{role}' for AgentRelay task '{task_id}' at stage '{status}'. "
         f"Use workflow-mcp `fetch_task` with task_id='{task_id}' to read the task context, "
@@ -83,6 +125,7 @@ def build_command(
     model_spec: ModelSpec | None = None,
     *,
     role: str | None = None,
+    status: str | None = None,
 ) -> list[str]:
     """Build the official non-interactive CLI invocation for the configured runner."""
     prefix = resolve_windows_runner_prefix(runner.executable)
@@ -92,6 +135,8 @@ def build_command(
             cmd.extend(["-m", model_spec.model])
             if model_spec.effort:
                 cmd.extend(["-c", f'model_reasoning_effort="{model_spec.effort}"'])
+        if status in (*DISCUSS_STAGES, "PLAN_HANDOFF"):
+            cmd.extend(["-s", "read-only"])
         cmd.extend([
             "-c", 'mcp_servers.workflow-mcp.default_tools_approval_mode="approve"',
             "-c", 'mcp_servers.workflow-mcp.enabled_tools=["fetch_task", "submit_handoff"]',
@@ -271,7 +316,7 @@ def dispatch_task(
     before = controller.status(task_id)
     if not before["current_revision"]:
         raise Rejected("project branch or HEAD changed; rebind before dispatching")
-    if before["status"] in TERMINAL or before["owner"] is None:
+    if before["status"] in OPERATOR_GATED or before["owner"] is None:
         raise Rejected("task is not waiting on an agent role")
 
     role = before["owner"]
@@ -286,11 +331,26 @@ def dispatch_task(
         raise Rejected("dispatch timeout must be between 1 and 1800 seconds")
 
     request_id = f"dispatch-{role}-{uuid4().hex[:12]}"
-    prompt = build_prompt(task_id, before["status"], role, before["head_sha"], request_id)
-    command = build_command(controller.profile, runner, prompt, model_spec, role=role)
+    prompt = build_prompt(
+        task_id,
+        before["status"],
+        role,
+        before["head_sha"],
+        request_id,
+        discussion_round=before.get("discussion_round"),
+        max_discussion_rounds=before.get("max_discussion_rounds"),
+    )
+    command = build_command(
+        controller.profile,
+        runner,
+        prompt,
+        model_spec,
+        role=role,
+        status=before["status"],
+    )
 
     if dry_run:
-        return {
+        plan = {
             "dry_run": True,
             "project_id": controller.profile.project_id,
             "task_id": task_id,
@@ -303,6 +363,10 @@ def dispatch_task(
             "timeout_seconds": effective_timeout,
             "command": command,
         }
+        if before.get("route") == "discuss":
+            plan["discussion_round"] = before["discussion_round"]
+            plan["max_discussion_rounds"] = before["max_discussion_rounds"]
+        return plan
 
     store = TaskStore(controller.profile)
     with store.directory(task_id) as (dir_fd, _filename):
@@ -357,7 +421,7 @@ def dispatch_task(
         )
 
     summary = _extract_latest_excerpt(controller.profile, task_id, request_id) if advanced else ""
-    return {
+    result = {
         "project_id": controller.profile.project_id,
         "task_id": task_id,
         "dispatched_role": role,
@@ -374,3 +438,7 @@ def dispatch_task(
         "log_path": str(log_path),
         "summary": summary,
     }
+    if after.get("route") == "discuss":
+        result["discussion_round"] = after["discussion_round"]
+        result["max_discussion_rounds"] = after["max_discussion_rounds"]
+    return result

@@ -8,7 +8,7 @@ from .controller import Controller
 from .dispatch import dispatch_task
 from .hud_feed import publish
 from .projects import load_profile
-from .protocol import Rejected
+from .protocol import DEFAULT_DISCUSSION_ROUNDS, Rejected
 from .setup_project import setup_project
 
 
@@ -23,17 +23,26 @@ def main():
     setup.add_argument("--profile-out", type=Path, default=None)
     setup.add_argument("--implementer", default="sol")
     setup.add_argument("--reviewer", default="neon")
+    setup.add_argument("--co-lead", default="astra")
+    setup.add_argument("--max-discussion-rounds", type=int, default=DEFAULT_DISCUSSION_ROUNDS)
     setup.add_argument("--codex", type=Path, default=None)
     setup.add_argument("--agy", type=Path, default=None)
     setup.add_argument("--force", action="store_true")
     init = commands.add_parser("init")
     init.add_argument("task_id")
-    init.add_argument("--level", choices=["S", "M"], required=True)
-    init.add_argument("--route", choices=["solo", "review"], required=True)
+    init.add_argument("--level", choices=["S", "M", "L"], required=True)
+    init.add_argument("--route", choices=["solo", "review", "discuss"], required=True)
     init.add_argument("--brief", type=Path, required=True)
+    init.add_argument("--max-rounds", type=int, default=None)
 
     for action in ("status", "approve", "rebind-head"):
         commands.add_parser(action).add_argument("task_id")
+
+    resolve = commands.add_parser("resolve-discussion", help="operator decision when L-level plan discussion hits round limit")
+    resolve.add_argument("task_id")
+    note_group = resolve.add_mutually_exclusive_group(required=True)
+    note_group.add_argument("--note")
+    note_group.add_argument("--note-file", type=Path)
 
     disp = commands.add_parser("dispatch", help="run the current owner's configured official CLI for one stage")
     disp.add_argument("task_id")
@@ -62,6 +71,8 @@ def main():
                 profile_out=args.profile_out,
                 implementer=args.implementer,
                 reviewer=args.reviewer,
+                co_lead=args.co_lead,
+                max_discussion_rounds=args.max_discussion_rounds,
                 codex_bin=args.codex,
                 agy_bin=args.agy,
                 force=args.force,
@@ -82,11 +93,20 @@ def main():
             publish(controller, args.task_id, args.output, args.watch)
             return
         if args.action == "init":
-            result = controller.initialize(args.task_id, args.level, args.route, args.brief.read_text(encoding="utf-8"))
+            result = controller.initialize(
+                args.task_id,
+                args.level,
+                args.route,
+                args.brief.read_text(encoding="utf-8"),
+                max_discussion_rounds=args.max_rounds,
+            )
         elif args.action == "status":
             result = controller.status(args.task_id)
         elif args.action == "approve":
             result = controller.approve(args.task_id)
+        elif args.action == "resolve-discussion":
+            note = args.note if args.note is not None else args.note_file.read_text(encoding="utf-8")
+            result = controller.resolve_discussion(args.task_id, note)
         elif args.action == "dispatch":
             result = dispatch_task(
                 controller,

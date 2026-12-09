@@ -171,6 +171,151 @@ class DispatchTests(unittest.TestCase):
             with self.assertRaises(Rejected):
                 load_profile(bad_path)
 
+    def test_discuss_dry_run_configures_read_only_and_co_lead_role(self):
+        discuss_profile_path = self.temp / "discuss-profile.json"
+        discuss_profile_path.write_text(
+            json.dumps({
+                "project_id": "ALPHA",
+                "repository_root": str(self.repo),
+                "task_dir": ".agent-workflow/tasks",
+                "task_id_prefix": "TASK",
+                "roles": {"implementer": "sol", "reviewer": "neon", "co_lead": "astra"},
+                "max_discussion_rounds": 3,
+                "runners": {
+                    "sol": {
+                        "kind": "codex",
+                        "executable": str(self.codex_runner),
+                        "models": {"L": {"model": "gpt-6.2-sol", "effort": "high"}},
+                    },
+                    "astra": {
+                        "kind": "codex",
+                        "executable": str(self.codex_runner),
+                        "models": {
+                            "L": {"model": "gpt-6.2-astra", "effort": "medium"},
+                            "high": {"model": "gpt-6.2-astra", "effort": "high"},
+                        },
+                    },
+                    "neon": {
+                        "kind": "antigravity",
+                        "executable": str(self.agy_runner),
+                        "models": {"L": {"model": "gemini-4-neon-high"}},
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        profile = load_profile(discuss_profile_path)
+        operator = Controller(profile)
+        l_task = operator.initialize("TASK-020", "L", "discuss", "High-risk billing refactor")
+
+        lead_plan = dispatch_task(operator, "TASK-020", dry_run=True)
+        self.assertEqual(lead_plan["role"], "neon")
+        self.assertEqual(lead_plan["from_status"], "DISCUSS_LEAD")
+        self.assertEqual(lead_plan["discussion_round"], 1)
+        self.assertIn("discussion round 1/3", lead_plan["command"][2])
+
+        Controller(profile, "neon").submit_handoff("TASK-020", l_task["head_sha"], "lead-1", "Draft plan")
+        co_plan = dispatch_task(operator, "TASK-020", dry_run=True)
+        self.assertEqual(co_plan["role"], "astra")
+        self.assertEqual(co_plan["selected_model"], "gpt-6.2-astra (medium)")
+        self.assertIn('model_reasoning_effort="medium"', co_plan["command"])
+        self.assertEqual(co_plan["from_status"], "DISCUSS_CO_LEAD")
+        self.assertIn("-s", co_plan["command"])
+        self.assertEqual(co_plan["command"][co_plan["command"].index("-s") + 1], "read-only")
+        self.assertIn('mcp_servers.workflow-mcp.default_tools_approval_mode="approve"', co_plan["command"])
+        mcp_override = [arg for arg in co_plan["command"] if arg.startswith("mcp_servers.workflow-mcp.args=")]
+        self.assertEqual(len(mcp_override), 1)
+        self.assertIn('"--role", "astra"', mcp_override[0])
+        self.assertIn("decision='agree'", co_plan["command"][-1])
+        self.assertIn("decision='revise'", co_plan["command"][-1])
+
+        co_plan_high = dispatch_task(operator, "TASK-020", dry_run=True, tier="high")
+        self.assertEqual(co_plan_high["selected_model"], "gpt-6.2-astra (high)")
+        self.assertIn('model_reasoning_effort="high"', co_plan_high["command"])
+
+    def test_discuss_end_to_end_dispatch_and_awaiting_decision_guard(self):
+        discuss_runner_code = f"""
+import os
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, {SRC_DIR!r})
+from agentrelay.controller import Controller
+from agentrelay.projects import load_profile
+
+mode = sys.argv[1]
+prompt = sys.argv[-1] if mode == "exec" else sys.argv[2]
+role = re.search(r"role '([^']+)'", prompt).group(1)
+task_id = re.search(r"AgentRelay task '([^']+)'", prompt).group(1)
+head_sha = re.search(r"head_sha='([0-9a-f]{{40}})'", prompt).group(1)
+request_id = re.search(r"request_id='([^']+)'", prompt).group(1)
+profile_path = Path(os.environ["MOCK_PROFILE_PATH"])
+
+controller = Controller(load_profile(profile_path), role=role)
+task = controller.fetch_task(task_id)
+decision = None
+if task["status"] == "DISCUSS_CO_LEAD":
+    decision = "revise" if task["discussion_round"] == 1 else "agree"
+controller.submit_handoff(
+    task_id,
+    head_sha,
+    request_id,
+    f"Stage {{task['status']}} round={{task.get('discussion_round')}} by {{role}}",
+    decision=decision,
+)
+"""
+        codex_d = write_mock_runner(self.temp / "mock-codex-discuss", discuss_runner_code)
+        agy_d = write_mock_runner(self.temp / "mock-agy-discuss", discuss_runner_code)
+        discuss_profile = self.temp / "discuss-e2e.json"
+        discuss_profile.write_text(
+            json.dumps({
+                "project_id": "ALPHA",
+                "repository_root": str(self.repo),
+                "task_dir": ".agent-workflow/tasks",
+                "task_id_prefix": "TASK",
+                "roles": {"implementer": "sol", "reviewer": "neon", "co_lead": "astra"},
+                "max_discussion_rounds": 2,
+                "runners": {
+                    "sol": {"kind": "codex", "executable": str(codex_d), "timeout_seconds": 30},
+                    "astra": {"kind": "codex", "executable": str(codex_d), "timeout_seconds": 30},
+                    "neon": {"kind": "antigravity", "executable": str(agy_d), "timeout_seconds": 30},
+                },
+            }),
+            encoding="utf-8",
+        )
+        profile = load_profile(discuss_profile)
+        operator = Controller(profile)
+        operator.initialize("TASK-021", "L", "discuss", "E2E discuss flow")
+
+        with patch.dict(os.environ, {"MOCK_PROFILE_PATH": str(discuss_profile)}):
+            s1 = dispatch_task(operator, "TASK-021")
+            self.assertEqual((s1["from_status"], s1["to_status"], s1["next_owner"]), ("DISCUSS_LEAD", "DISCUSS_CO_LEAD", "astra"))
+            s2 = dispatch_task(operator, "TASK-021")
+            self.assertEqual((s2["from_status"], s2["to_status"], s2["discussion_round"]), ("DISCUSS_CO_LEAD", "DISCUSS_LEAD", 2))
+            s3 = dispatch_task(operator, "TASK-021")
+            self.assertEqual(s3["to_status"], "DISCUSS_CO_LEAD")
+            s4 = dispatch_task(operator, "TASK-021")
+            self.assertEqual((s4["to_status"], s4["next_owner"]), ("PLAN_HANDOFF", "neon"))
+            s5 = dispatch_task(operator, "TASK-021")
+            self.assertEqual((s5["to_status"], s5["next_owner"]), ("IMPLEMENT", "sol"))
+            s6 = dispatch_task(operator, "TASK-021")
+            self.assertEqual((s6["to_status"], s6["next_owner"]), ("REVIEW", "neon"))
+            s7 = dispatch_task(operator, "TASK-021")
+            self.assertEqual((s7["to_status"], s7["next_action"]), ("AWAITING_APPROVAL", "approve_manually"))
+
+        # Deadlock -> AWAITING_DECISION blocks dispatch until resolve_discussion.
+        operator.initialize("TASK-022", "L", "discuss", "Deadlock dispatch guard", max_discussion_rounds=1)
+        with patch.dict(os.environ, {"MOCK_PROFILE_PATH": str(discuss_profile)}):
+            dispatch_task(operator, "TASK-022")
+            deadlock = dispatch_task(operator, "TASK-022")
+            self.assertEqual(deadlock["to_status"], "AWAITING_DECISION")
+            with self.assertRaises(Rejected):
+                dispatch_task(operator, "TASK-022")
+            operator.resolve_discussion("TASK-022", "User approved plan A.")
+            resumed = dispatch_task(operator, "TASK-022")
+            self.assertEqual((resumed["from_status"], resumed["to_status"]), ("PLAN_HANDOFF", "IMPLEMENT"))
+
     def test_anti_recursion_guard_blocks_nested_dispatch(self):
         with patch.dict(os.environ, {DISPATCH_DEPTH_ENV: "1"}):
             with self.assertRaises(Rejected):
@@ -299,6 +444,9 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("优先派单", rules)
         self.assertIn("方案确认即含派单授权", rules)
         self.assertIn("git diff", rules)
+        self.assertIn("Astra", rules)
+        self.assertIn("gpt-6.2-astra", rules)
+        self.assertIn("resolve-discussion", rules)
 
     def test_level_and_tier_model_selection_for_codex_and_antigravity(self):
         self.write_profile({
@@ -379,6 +527,151 @@ class DispatchTests(unittest.TestCase):
             }), encoding="utf-8")
             with self.assertRaises(Rejected):
                 load_profile(bad_path)
+
+    def test_discuss_dry_run_configures_read_only_and_co_lead_role(self):
+        discuss_profile_path = self.temp / "discuss-profile.json"
+        discuss_profile_path.write_text(
+            json.dumps({
+                "project_id": "ALPHA",
+                "repository_root": str(self.repo),
+                "task_dir": ".agent-workflow/tasks",
+                "task_id_prefix": "TASK",
+                "roles": {"implementer": "sol", "reviewer": "neon", "co_lead": "astra"},
+                "max_discussion_rounds": 3,
+                "runners": {
+                    "sol": {
+                        "kind": "codex",
+                        "executable": str(self.codex_runner),
+                        "models": {"L": {"model": "gpt-6.2-sol", "effort": "high"}},
+                    },
+                    "astra": {
+                        "kind": "codex",
+                        "executable": str(self.codex_runner),
+                        "models": {
+                            "L": {"model": "gpt-6.2-astra", "effort": "medium"},
+                            "high": {"model": "gpt-6.2-astra", "effort": "high"},
+                        },
+                    },
+                    "neon": {
+                        "kind": "antigravity",
+                        "executable": str(self.agy_runner),
+                        "models": {"L": {"model": "gemini-4-neon-high"}},
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        profile = load_profile(discuss_profile_path)
+        operator = Controller(profile)
+        l_task = operator.initialize("TASK-020", "L", "discuss", "High-risk billing refactor")
+
+        lead_plan = dispatch_task(operator, "TASK-020", dry_run=True)
+        self.assertEqual(lead_plan["role"], "neon")
+        self.assertEqual(lead_plan["from_status"], "DISCUSS_LEAD")
+        self.assertEqual(lead_plan["discussion_round"], 1)
+        self.assertIn("discussion round 1/3", lead_plan["command"][2])
+
+        Controller(profile, "neon").submit_handoff("TASK-020", l_task["head_sha"], "lead-1", "Draft plan")
+        co_plan = dispatch_task(operator, "TASK-020", dry_run=True)
+        self.assertEqual(co_plan["role"], "astra")
+        self.assertEqual(co_plan["selected_model"], "gpt-6.2-astra (medium)")
+        self.assertIn('model_reasoning_effort="medium"', co_plan["command"])
+        self.assertEqual(co_plan["from_status"], "DISCUSS_CO_LEAD")
+        self.assertIn("-s", co_plan["command"])
+        self.assertEqual(co_plan["command"][co_plan["command"].index("-s") + 1], "read-only")
+        self.assertIn('mcp_servers.workflow-mcp.default_tools_approval_mode="approve"', co_plan["command"])
+        mcp_override = [arg for arg in co_plan["command"] if arg.startswith("mcp_servers.workflow-mcp.args=")]
+        self.assertEqual(len(mcp_override), 1)
+        self.assertIn('"--role", "astra"', mcp_override[0])
+        self.assertIn("decision='agree'", co_plan["command"][-1])
+        self.assertIn("decision='revise'", co_plan["command"][-1])
+
+        co_plan_high = dispatch_task(operator, "TASK-020", dry_run=True, tier="high")
+        self.assertEqual(co_plan_high["selected_model"], "gpt-6.2-astra (high)")
+        self.assertIn('model_reasoning_effort="high"', co_plan_high["command"])
+
+    def test_discuss_end_to_end_dispatch_and_awaiting_decision_guard(self):
+        discuss_runner_code = f"""
+import os
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, {SRC_DIR!r})
+from agentrelay.controller import Controller
+from agentrelay.projects import load_profile
+
+mode = sys.argv[1]
+prompt = sys.argv[-1] if mode == "exec" else sys.argv[2]
+role = re.search(r"role '([^']+)'", prompt).group(1)
+task_id = re.search(r"AgentRelay task '([^']+)'", prompt).group(1)
+head_sha = re.search(r"head_sha='([0-9a-f]{{40}})'", prompt).group(1)
+request_id = re.search(r"request_id='([^']+)'", prompt).group(1)
+profile_path = Path(os.environ["MOCK_PROFILE_PATH"])
+
+controller = Controller(load_profile(profile_path), role=role)
+task = controller.fetch_task(task_id)
+decision = None
+if task["status"] == "DISCUSS_CO_LEAD":
+    decision = "revise" if task["discussion_round"] == 1 else "agree"
+controller.submit_handoff(
+    task_id,
+    head_sha,
+    request_id,
+    f"Stage {{task['status']}} round={{task.get('discussion_round')}} by {{role}}",
+    decision=decision,
+)
+"""
+        codex_d = write_mock_runner(self.temp / "mock-codex-discuss", discuss_runner_code)
+        agy_d = write_mock_runner(self.temp / "mock-agy-discuss", discuss_runner_code)
+        discuss_profile = self.temp / "discuss-e2e.json"
+        discuss_profile.write_text(
+            json.dumps({
+                "project_id": "ALPHA",
+                "repository_root": str(self.repo),
+                "task_dir": ".agent-workflow/tasks",
+                "task_id_prefix": "TASK",
+                "roles": {"implementer": "sol", "reviewer": "neon", "co_lead": "astra"},
+                "max_discussion_rounds": 2,
+                "runners": {
+                    "sol": {"kind": "codex", "executable": str(codex_d), "timeout_seconds": 30},
+                    "astra": {"kind": "codex", "executable": str(codex_d), "timeout_seconds": 30},
+                    "neon": {"kind": "antigravity", "executable": str(agy_d), "timeout_seconds": 30},
+                },
+            }),
+            encoding="utf-8",
+        )
+        profile = load_profile(discuss_profile)
+        operator = Controller(profile)
+        operator.initialize("TASK-021", "L", "discuss", "E2E discuss flow")
+
+        with patch.dict(os.environ, {"MOCK_PROFILE_PATH": str(discuss_profile)}):
+            s1 = dispatch_task(operator, "TASK-021")
+            self.assertEqual((s1["from_status"], s1["to_status"], s1["next_owner"]), ("DISCUSS_LEAD", "DISCUSS_CO_LEAD", "astra"))
+            s2 = dispatch_task(operator, "TASK-021")
+            self.assertEqual((s2["from_status"], s2["to_status"], s2["discussion_round"]), ("DISCUSS_CO_LEAD", "DISCUSS_LEAD", 2))
+            s3 = dispatch_task(operator, "TASK-021")
+            self.assertEqual(s3["to_status"], "DISCUSS_CO_LEAD")
+            s4 = dispatch_task(operator, "TASK-021")
+            self.assertEqual((s4["to_status"], s4["next_owner"]), ("PLAN_HANDOFF", "neon"))
+            s5 = dispatch_task(operator, "TASK-021")
+            self.assertEqual((s5["to_status"], s5["next_owner"]), ("IMPLEMENT", "sol"))
+            s6 = dispatch_task(operator, "TASK-021")
+            self.assertEqual((s6["to_status"], s6["next_owner"]), ("REVIEW", "neon"))
+            s7 = dispatch_task(operator, "TASK-021")
+            self.assertEqual((s7["to_status"], s7["next_action"]), ("AWAITING_APPROVAL", "approve_manually"))
+
+        # Deadlock -> AWAITING_DECISION blocks dispatch until resolve_discussion.
+        operator.initialize("TASK-022", "L", "discuss", "Deadlock dispatch guard", max_discussion_rounds=1)
+        with patch.dict(os.environ, {"MOCK_PROFILE_PATH": str(discuss_profile)}):
+            dispatch_task(operator, "TASK-022")
+            deadlock = dispatch_task(operator, "TASK-022")
+            self.assertEqual(deadlock["to_status"], "AWAITING_DECISION")
+            with self.assertRaises(Rejected):
+                dispatch_task(operator, "TASK-022")
+            operator.resolve_discussion("TASK-022", "User approved plan A.")
+            resumed = dispatch_task(operator, "TASK-022")
+            self.assertEqual((resumed["from_status"], resumed["to_status"]), ("PLAN_HANDOFF", "IMPLEMENT"))
 
 
 if __name__ == "__main__":
