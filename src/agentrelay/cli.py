@@ -1,6 +1,7 @@
 """Operate AgentRelay tasks and generate workspace MCP configuration."""
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from .adapters import workspace_config, workspace_instructions
@@ -30,7 +31,8 @@ def main():
     init.add_argument("task_id")
     init.add_argument("--level", choices=["S", "M"], required=True)
     init.add_argument("--route", choices=["solo", "review"], required=True)
-    init.add_argument("--brief", type=Path, required=True)
+    init.add_argument("--from", dest="initiator", choices=["codex", "antigravity"], required=True)
+    init.add_argument("--brief", type=Path, required=True, help="UTF-8 file path or - for standard input")
 
     for action in ("status", "approve", "rebind-head"):
         commands.add_parser(action).add_argument("task_id")
@@ -38,7 +40,7 @@ def main():
     disp = commands.add_parser("dispatch", help="run the current owner's configured official CLI for one stage")
     disp.add_argument("task_id")
     disp.add_argument("--timeout", type=int, default=None)
-    disp.add_argument("--tier", choices=["medium", "high"], default=None)
+    disp.add_argument("--tier", choices=["medium"], default=None)
     disp.add_argument("--dry-run", action="store_true")
 
     hud = commands.add_parser("hud-feed", help="publish read-only task status for a local panel")
@@ -50,7 +52,7 @@ def main():
     config.add_argument("--client", choices=["codex", "antigravity"], required=True)
     config.add_argument("--role", required=True)
 
-    commands.add_parser("workspace-rules", help="print project AGENTS.md triage and relay instructions")
+    commands.add_parser("workspace-rules", help="print project AGENTS.md rules for optional handoffs")
 
     args = parser.parse_args()
     try:
@@ -82,7 +84,14 @@ def main():
             publish(controller, args.task_id, args.output, args.watch)
             return
         if args.action == "init":
-            result = controller.initialize(args.task_id, args.level, args.route, args.brief.read_text(encoding="utf-8"))
+            result = controller.initialize(
+                args.task_id,
+                args.level,
+                args.route,
+                (sys.stdin.buffer.read().decode("utf-8-sig") if args.brief == Path("-")
+                 else args.brief.read_text(encoding="utf-8-sig")),
+                initiator=args.initiator,
+            )
         elif args.action == "status":
             result = controller.status(args.task_id)
         elif args.action == "approve":

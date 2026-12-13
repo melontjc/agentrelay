@@ -2,7 +2,7 @@
 
 # AgentRelay
 
-> **Local, Git-bound multi-agent handoff and confirmation-gated dispatch connecting OpenAI Codex and Google Antigravity (`agy`) over MCP stdio.**
+> **Local, Git-bound multi-agent handoff and on-demand dispatch connecting OpenAI Codex and Google Antigravity (`agy`) over MCP stdio.**
 
 AgentRelay gives **OpenAI Codex** and **Google Antigravity (`agy`)** a single, auditable local handoff protocol inside any Git repository. Each task lives in one project-local Markdown file (`.agent-workflow/tasks/<TASK_ID>.md`), exposed through a project-scoped MCP stdio server (`workflow-mcp`) with only two tools (`fetch_task` and `submit_handoff`). Every stage is bound to the exact repository root, Git branch, and `HEAD` SHA, and final task closure always requires explicit human approval.
 
@@ -11,9 +11,10 @@ AgentRelay gives **OpenAI Codex** and **Google Antigravity (`agy`)** a single, a
 ## Key Features
 
 - **Git-Bound & Drift-Safe**: Every handoff verifies the configured repository root, branch, and `HEAD` commit SHA. If the branch or `HEAD` moves, stale handoffs are rejected until the local operator explicitly runs `rebind-head`.
-- **Confirmation-Gated Bidirectional Dispatch**:
-  - Pairs an implementer role (`sol` / Codex) and a reviewer/manager role (`neon` / Antigravity);
-  - Runs `agentrelay dispatch <TASK_ID>` to invoke the active owner's official CLI non-interactively for a single stage after user confirmation;
+- **On-Demand Bidirectional Dispatch**
+  - Handle routine work locally. Dispatch within the authorized scope when a second client can help with implementation or review.
+  - The initiating client (`--from antigravity` or `--from codex`) owns planning, dispatch, and review. The peer implements the task. Both keep their existing configurations.
+  - Each `dispatch` invokes the current owner's official CLI for one stage using a **Medium-tier** model.
   - Enforces anti-recursion (`AGENTRELAY_DISPATCH_DEPTH=1`), per-task exclusive dispatch file locks, isolated log capture (`.agent-workflow/logs/`), and timeout process-tree cleanup.
 - **Least-Privilege Scoped MCP**: Non-interactive dispatch scopes CLI permissions strictly to `workflow-mcp` (`fetch_task` and `submit_handoff`) without modifying global user configs or trusting arbitrary repos.
 - **Native Cross-Platform Support**: Runs natively on **macOS, Linux, and Windows** (no WSL2 required), with Win32 `LockFileEx` file locking, automatic npm `.cmd` shim unwrapping to `node.exe`, CRLF/LF normalization, and stdio-safe Git subprocess execution.
@@ -27,9 +28,9 @@ AgentRelay gives **OpenAI Codex** and **Google Antigravity (`agy`)** a single, a
 | --- | --- | --- |
 | `S / solo` | Small single-owner task | `IMPLEMENT` → `AWAITING_APPROVAL` → `CLOSED` |
 | `M / solo` | Standard single-owner flow | `IMPLEMENT` → `AWAITING_APPROVAL` → `CLOSED` |
-| `M / review` | Proposal, cross-review, and finalization | `PROPOSE` (`sol`) → `REVIEW` (`neon`) → `FINALIZE` (`sol`) → `AWAITING_APPROVAL` → `CLOSED` |
+| `M / review` | Proposal, cross-review, and finalization | `PROPOSE` (worker) → `REVIEW` (manager) → `FINALIZE` (worker) → `AWAITING_APPROVAL` → `CLOSED` |
 
-> Agents can only advance stages via `submit_handoff`. Reaching `CLOSED` requires the local operator to review changes and run `agentrelay ... approve <TASK_ID>`.
+> Once a task reaches `AWAITING_APPROVAL`, the local operator reviews the changes and runs `approve` to close it. This command does not commit or merge code.
 
 ---
 
@@ -77,10 +78,10 @@ python -m venv ~/.agentrelay/venv
 agentrelay setup --repo /absolute/path/to/your-repo --project-id MYPROJ
 ```
 
-2. **Initialize and inspect a task**:
+2. **Initialize and inspect a task** (pass `--from antigravity` or `--from codex` according to the initiating client):
 
 ```sh
-agentrelay --profile ~/.agentrelay/profiles/myproj.json init MYPROJ-001 --level M --route review --brief /absolute/path/to/brief.md
+agentrelay --profile ~/.agentrelay/profiles/myproj.json init MYPROJ-001 --level M --route review --from antigravity --brief /absolute/path/to/brief.md
 agentrelay --profile ~/.agentrelay/profiles/myproj.json status MYPROJ-001
 ```
 
@@ -91,10 +92,17 @@ agentrelay --profile ~/.agentrelay/profiles/myproj.json dispatch MYPROJ-001 --dr
 agentrelay --profile ~/.agentrelay/profiles/myproj.json dispatch MYPROJ-001
 ```
 
-4. **Rebind after new commits or approve to close**:
+4. **Check the receipt**. Continue to the next stage only when this request returns `outcome=completed` and `advanced=true`. For `blocked`, resolve the issue and retry with a new request. For `missing`, inspect the log and working tree first. See the [dispatch guide](docs/dispatch.md).
+
+If the branch or `HEAD` changes, rebind and restart from the first stage.
 
 ```sh
 agentrelay --profile ~/.agentrelay/profiles/myproj.json rebind-head MYPROJ-001
+```
+
+5. **Approve locally** only after reviewing the results of a task in `AWAITING_APPROVAL`.
+
+```sh
 agentrelay --profile ~/.agentrelay/profiles/myproj.json approve MYPROJ-001
 ```
 

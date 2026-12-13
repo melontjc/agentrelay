@@ -1,6 +1,7 @@
 """The two project-bound AgentRelay tools over local MCP stdio."""
 import argparse
 from pathlib import Path
+from typing import Literal
 
 from .controller import Controller
 from .projects import load_profile
@@ -34,9 +35,10 @@ def main():
         return controller.fetch_task(task_id)
 
     @app.tool()
-    def submit_handoff(task_id: str, head_sha: str, request_id: str, result: str) -> dict:
-        """Submit this phase's result for the bound project and role."""
-        return controller.submit_handoff(task_id, head_sha, request_id, result)
+    def submit_handoff(task_id: str, head_sha: str, request_id: str, result: str,
+                       outcome: Literal["completed", "blocked"] = "completed") -> dict:
+        """Report the result. Use outcome='blocked' to keep this stage open for another attempt."""
+        return controller.submit_handoff(task_id, head_sha, request_id, result, outcome=outcome)
 
     app.run(transport="stdio")
 

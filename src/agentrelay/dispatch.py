@@ -19,7 +19,7 @@ from ._fs import (
     unlock_file,
     verify_root_identity,
 )
-from .projects import ModelSpec, Profile, Runner
+from .projects import ModelSpec, Profile, Runner, fixed_model_for_kind
 from .protocol import TERMINAL, Rejected
 from .store import TaskStore, verify_regular
 
@@ -35,19 +35,16 @@ AGY_SCOPED_SETTINGS = (
 
 
 def build_prompt(task_id: str, status: str, role: str, head_sha: str, request_id: str) -> str:
-    """Build a concise, stage-scoped prompt with strict execution discipline for the target role."""
+    """Give the assigned role a bounded, single-stage handoff."""
     return (
-        f"You are acting as role '{role}' for AgentRelay task '{task_id}' at stage '{status}'. "
-        f"Use workflow-mcp `fetch_task` with task_id='{task_id}' to read the task context, "
-        f"complete only this stage, and submit your result via `submit_handoff` with "
-        f"task_id='{task_id}', head_sha='{head_sha}', and request_id='{request_id}'. "
-        f"Do NOT dispatch or trigger any subsequent handoff. "
-        f"Execution discipline: "
-        f"(1) Treat the fetched task brief as the sole source of truth—skip broad repo/doc/skill/memory cold-start reads unless the brief explicitly names a file. "
-        f"(2) Edit only files explicitly in scope; do NOT refactor unrelated code, edit unrequested docs, or capture/inspect screenshots unless explicitly requested. "
-        f"(3) Run build/test commands strictly sequentially in the foreground (blocking until completion); NEVER run parallel builds on shared build caches (e.g., DerivedData, target, build) or poll background logs repeatedly with tail/rg. "
-        f"(4) Stop and report BLOCKED in `submit_handoff` after at most 2 failed fix attempts on the same error or whenever an unspecified decision/lock blocks progress—never guess. "
-        f"(5) Keep commands minimal and submit a concise structured handoff."
+        f"You are role '{role}' for AgentRelay task '{task_id}' at stage '{status}'. "
+        f"Read workflow-mcp fetch_task with task_id='{task_id}'. "
+        "Work only on this stage and within the authorized scope. Protect existing changes. "
+        "Choose checks appropriate to the task and serialize checks sharing build outputs. "
+        "Do not dispatch, approve, commit or merge. "
+        f"Report changes and verification via submit_handoff with task_id='{task_id}', "
+        f"head_sha='{head_sha}', request_id='{request_id}'. "
+        "If blocked, set outcome='blocked' and explain what is needed."
     )
 
 
@@ -76,6 +73,66 @@ def resolve_windows_runner_prefix(executable: Path, *, windows: bool | None = No
     return [node_exe, str(target_js)]
 
 
+_FORBIDDEN_LONG_FLAGS = (
+    "--model",
+    "--effort",
+    "-effort",
+    "--settings",
+    "-settings",
+    "--reasoning-effort",
+    "--model-reasoning-effort",
+    "--profile",
+)
+
+
+def _is_allowed_config_override(value: str) -> bool:
+    key, sep, raw_val = value.partition("=")
+    if not sep:
+        return False
+    return key.strip().casefold() == "approval_policy" and bool(raw_val.strip())
+
+
+def validate_extra_args(extra_args: tuple[str, ...] | list[str]) -> None:
+    """Reject extra_args attempting to override model, effort, profile, or disallowed config keys."""
+    i = 0
+    total = len(extra_args)
+    while i < total:
+        arg = extra_args[i]
+        lower = arg.casefold()
+        for flag in _FORBIDDEN_LONG_FLAGS:
+            if lower == flag or lower.startswith(f"{flag}="):
+                raise Rejected(f"runner extra_args cannot override {flag}")
+        if not arg.startswith("--"):
+            if arg.startswith("-m") or arg.startswith("-p"):
+                raise Rejected(f"runner extra_args cannot override {arg[:2]}")
+            if arg == "-c":
+                if i + 1 >= total or not _is_allowed_config_override(extra_args[i + 1]):
+                    raise Rejected("runner extra_args cannot use -c to override model, effort, profile, or config")
+                i += 2
+                continue
+            if arg.startswith("-c="):
+                if not _is_allowed_config_override(arg[3:]):
+                    raise Rejected("runner extra_args cannot use -c to override model, effort, profile, or config")
+                i += 1
+                continue
+            if arg.startswith("-c"):
+                if not _is_allowed_config_override(arg[2:]):
+                    raise Rejected("runner extra_args cannot use -c to override model, effort, profile, or config")
+                i += 1
+                continue
+        if lower == "--config":
+            if i + 1 >= total or not _is_allowed_config_override(extra_args[i + 1]):
+                raise Rejected("runner extra_args cannot use --config to override model, effort, profile, or config")
+            i += 2
+            continue
+        if lower.startswith("--config="):
+            if not _is_allowed_config_override(arg.split("=", 1)[1]):
+                raise Rejected("runner extra_args cannot use --config to override model, effort, profile, or config")
+            i += 1
+            continue
+        i += 1
+
+
 def build_command(
     profile: Profile,
     runner: Runner,
@@ -85,6 +142,12 @@ def build_command(
     role: str | None = None,
 ) -> list[str]:
     """Build the official non-interactive CLI invocation for the configured runner."""
+    expected_model = fixed_model_for_kind(runner.kind)
+    if model_spec is None:
+        model_spec = expected_model
+    elif model_spec != expected_model:
+        raise Rejected(f"unsupported model {model_spec.label()!r}; only {expected_model.label()!r} is allowed")
+    validate_extra_args(runner.extra_args)
     prefix = resolve_windows_runner_prefix(runner.executable)
     if runner.kind == "codex":
         cmd = [*prefix, "exec", "-C", str(profile.repository_root)]
@@ -124,21 +187,18 @@ def build_command(
     raise Rejected("unsupported runner kind")
 
 
-def _extract_latest_excerpt(profile: Profile, task_id: str, request_id: str) -> str:
-    store = TaskStore(profile)
-    with store.directory(task_id) as (dir_fd, filename):
-        task = store.load(dir_fd, filename)
-    marker = f"· {request_id}\n"
-    text = task.body
-    idx = text.rfind(marker)
-    if idx != -1:
-        section = text[idx + len(marker):].strip()
-    else:
-        parts = [part.strip() for part in text.split("\n## ") if part.strip()]
-        section = parts[-1] if parts else text.strip()
+def _dispatch_result(task, before, request_id):
+    """A different writer's handoff must not count as this runner's result."""
+    receipt = task.receipts.get(request_id)
+    if (not receipt or receipt["role"] != before["owner"]
+            or receipt["head_sha"] != before["head_sha"]):
+        return "missing", ""
+    outcome = "blocked" if receipt["status"] == "BLOCKED" else "completed"
+    marker = f"\n## {before['status']} · {before['owner']} · {request_id}\n"
+    section = task.body.partition(marker)[2].split("\n## ", 1)[0].strip()
     if len(section) > MAX_SUMMARY_CHARS:
-        return section[: MAX_SUMMARY_CHARS - 3].rstrip() + "..."
-    return section
+        section = section[: MAX_SUMMARY_CHARS - 3].rstrip() + "..."
+    return outcome, section
 
 
 @contextmanager
@@ -266,7 +326,7 @@ def dispatch_task(
     """Dispatch the active stage owner's configured official CLI once and return a compact summary."""
     depth = os.environ.get(DISPATCH_DEPTH_ENV, "").strip()
     if depth not in ("", "0"):
-        raise Rejected("nested dispatch is forbidden; each confirmation runs one handoff only")
+        raise Rejected("nested dispatch is forbidden")
 
     before = controller.status(task_id)
     if not before["current_revision"]:
@@ -294,6 +354,8 @@ def dispatch_task(
             "dry_run": True,
             "project_id": controller.profile.project_id,
             "task_id": task_id,
+            "manager": before["manager"],
+            "owner": role,
             "role": role,
             "runner_kind": runner.kind,
             "selected_model": model_spec.label() if model_spec else None,
@@ -305,7 +367,7 @@ def dispatch_task(
         }
 
     store = TaskStore(controller.profile)
-    with store.directory(task_id) as (dir_fd, _filename):
+    with store.directory(task_id) as (dir_fd, filename):
         with _open_dispatch_lock(dir_fd, task_id):
             log_path, log_fd = _open_log_file(controller.profile, task_id, before["status"], role)
             child_env = dict(os.environ)
@@ -348,18 +410,22 @@ def dispatch_task(
                         f"dispatch timed out after {effective_timeout}s; see {log_path}"
                     ) from exc
 
+            after = controller.status(task_id)
+            outcome, summary = _dispatch_result(store.load(dir_fd, filename), before, request_id)
+
     duration = round(time.monotonic() - started, 3)
-    after = controller.status(task_id)
-    advanced = after["status"] != before["status"]
-    if returncode != 0 and not advanced:
+    advanced = (outcome == "completed" and after["current_revision"]
+                and after["head_sha"] == before["head_sha"] and after["status"] != before["status"])
+    if returncode != 0 and outcome == "missing":
         raise Rejected(
             f"runner exited with code {returncode} without advancing task; see {log_path}"
         )
 
-    summary = _extract_latest_excerpt(controller.profile, task_id, request_id) if advanced else ""
     return {
         "project_id": controller.profile.project_id,
         "task_id": task_id,
+        "manager": before["manager"],
+        "owner": role,
         "dispatched_role": role,
         "runner_kind": runner.kind,
         "selected_model": model_spec.label() if model_spec else None,
@@ -368,6 +434,7 @@ def dispatch_task(
         "to_status": after["status"],
         "next_owner": after["owner"],
         "next_action": after["next_action"],
+        "outcome": outcome,
         "advanced": advanced,
         "exit_code": returncode,
         "duration_seconds": duration,

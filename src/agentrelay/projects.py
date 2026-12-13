@@ -14,6 +14,7 @@ from .protocol import GIT_SHA, PROJECT_ID, ROLE, STAGE_ROLE, Rejected, matches, 
 MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ALLOWED_MODEL_KEYS = {"S", "M", "L", "default", "medium", "high"}
 ALLOWED_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+CLIENTS = ("codex", "antigravity")
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,29 @@ class ModelSpec:
     def label(self) -> str:
         return f"{self.model} ({self.effort})" if self.effort else self.model
 
+    def to_config(self) -> dict[str, str]:
+        data = {"model": self.model}
+        if self.effort is not None:
+            data["effort"] = self.effort
+        return data
+
+
+FIXED_RUNNER_MODELS: dict[str, ModelSpec] = {
+    "codex": ModelSpec("gpt-6.2-sol", "medium"),
+    "antigravity": ModelSpec("gemini-4-neon-medium"),
+}
+
+
+def fixed_model_for_kind(kind: str) -> ModelSpec:
+    if kind not in FIXED_RUNNER_MODELS:
+        raise Rejected("unsupported runner kind")
+    return FIXED_RUNNER_MODELS[kind]
+
+
+def default_runner_models(kind: str) -> dict[str, dict[str, str]]:
+    spec = fixed_model_for_kind(kind)
+    return {key: spec.to_config() for key in ("S", "M", "L", "medium")}
+
 
 @dataclass(frozen=True)
 class Runner:
@@ -33,15 +57,10 @@ class Runner:
     timeout_seconds: int = 300
     models: tuple[tuple[str, ModelSpec], ...] = ()
 
-    def model_for(self, level: str, *, tier: str | None = None) -> ModelSpec | None:
-        mapping = dict(self.models)
-        if tier is not None:
-            if tier not in mapping:
-                raise Rejected(f"no model configured for tier {tier!r}")
-            return mapping[tier]
-        if level in mapping:
-            return mapping[level]
-        return mapping.get("default")
+    def model_for(self, level: str, *, tier: str | None = None) -> ModelSpec:
+        if tier is not None and tier != "medium":
+            raise Rejected(f"unsupported model tier {tier!r}; only 'medium' is allowed")
+        return fixed_model_for_kind(self.kind)
 
 
 @dataclass(frozen=True)
@@ -56,8 +75,34 @@ class Profile:
     runners: tuple[tuple[str, Runner], ...] = ()
     profile_path: Path | None = None
 
-    def stage_owner(self, stage):
-        return getattr(self, STAGE_ROLE[stage])
+    def peer_role(self, role: str) -> str:
+        if role == self.implementer:
+            return self.reviewer
+        if role == self.reviewer:
+            return self.implementer
+        raise Rejected("role is not configured for this project")
+
+    def role_for_client(self, client: str) -> str:
+        if client not in CLIENTS:
+            raise Rejected(f"unsupported initiator client {client!r}")
+        matched = [role for role, runner in self.runners if runner.kind == client]
+        if len(matched) > 1:
+            raise Rejected(f"ambiguous runner mapping for client {client!r}")
+        if len(matched) == 1:
+            return matched[0]
+        fallback = self.implementer if client == "codex" else self.reviewer
+        bound_other = {role for role, runner in self.runners if runner.kind != client}
+        if len(bound_other) > 1 or fallback in bound_other:
+            raise Rejected(f"ambiguous runner mapping for client {client!r}")
+        return fallback
+
+    def stage_owner(self, stage: str, *, manager: str | None = None) -> str:
+        slot = STAGE_ROLE[stage]
+        if manager is None:
+            return getattr(self, slot)
+        if not self.accepts_role(manager):
+            raise Rejected("task manager is not configured for this project")
+        return manager if slot == "reviewer" else self.peer_role(manager)
 
     def accepts_role(self, role):
         return role in (self.implementer, self.reviewer)

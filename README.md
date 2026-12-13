@@ -2,20 +2,20 @@
 
 # AgentRelay
 
-> **面向本地 Git 仓库的双端 AI Agent 协同接力与确认门控派单工具（基于 MCP stdio）**
+> **面向本地 Git 仓库的双端 AI Agent 协作与按需派单工具（基于 MCP stdio）**
 >
-> *Local, Git-bound multi-agent handoff and confirmation-gated dispatch connecting **OpenAI Codex** and **Google Antigravity (`agy`)** via MCP stdio.*
+> *Local, Git-bound multi-agent handoff and on-demand dispatch connecting **OpenAI Codex** and **Google Antigravity (`agy`)** via MCP stdio.*
 
-AgentRelay 让 **OpenAI Codex** 与 **Google Antigravity（`agy`）** 在同一个本地 Git 项目中以标准化的协议接力协作。所有任务状态与阶段交接记录都保存在项目目录内的单一 Markdown 文件中（`.agent-workflow/tasks/<TASK_ID>.md`），并通过项目级 MCP stdio（`workflow-mcp`）提供受控的 `fetch_task` 与 `submit_handoff` 工具——确保**跨客户端协同、Git 分支/提交强绑定、确认后再派单、以及人工最终审批闭环**。
+AgentRelay 让 **OpenAI Codex** 与 **Google Antigravity（`agy`）** 在同一个本地 Git 项目中接力协作。常规本地工作可以直接完成。需要分工或交叉审查时，在授权范围内按需派单。每个任务的状态与交接记录保存在 `.agent-workflow/tasks/<TASK_ID>.md`，双方通过项目级 MCP stdio（`workflow-mcp`）调用 `fetch_task` 与 `submit_handoff`。
 
 ---
 
 ## 核心特性
 
 - **项目强绑定与防漂移**：每个任务严格绑定项目配置、当前 Git 分支与 `HEAD` 提交 SHA；若工作区分支或提交发生变化，自动拒绝过期交接，必须由本地操作者显式执行 `rebind-head` 后重开。
-- **双端分工与确认门控派单**：
-  - 默认以 **Antigravity（`neon`）** 作为主管/审查方，**Codex（`sol`）** 作为实现/执行方；
-  - 支持通过 `agentrelay dispatch <TASK_ID>` 在用户确认后一键拉起另一端官方 CLI 完成单阶段施工或审查；
+- **双端分工与按需派单**
+  - 发起端（`--from antigravity` 或 `--from codex`）负责规划、派单与验收，另一端负责实施。双方沿用各自的配置。
+  - 每次 `dispatch` 只启动当前阶段负责方的官方 CLI，运行时固定使用 **Medium 档**模型。
   - 每次 `dispatch` 自动注入 `AGENTRELAY_DISPATCH_DEPTH=1`（禁止递归套娃派单）、单任务互斥文件锁、独立日志隔离（`.agent-workflow/logs/`）以及超时进程树清理。
 - **最小权限作用域 MCP**：非交互派单期间，两端 CLI 仅被授予 `workflow-mcp` 的 `fetch_task` 与 `submit_handoff` 两个工具权限，不放大全局环境权限。
 - **原生跨平台支持**：原生支持 **macOS / Linux / Windows**（无需 WSL2），在 Windows 上已内置 Win32 `LockFileEx` 锁、npm `.cmd` 包装器直接 `node.exe` 解包、CRLF/LF 自动兼容以及 MCP stdio 子进程管道隔离。
@@ -29,9 +29,9 @@ AgentRelay 让 **OpenAI Codex** 与 **Google Antigravity（`agy`）** 在同一�
 | --- | --- | --- |
 | `S / solo` | 明确的小型单人任务 | `IMPLEMENT` → `AWAITING_APPROVAL` → `CLOSED` |
 | `M / solo` | 常规单角色直通任务 | `IMPLEMENT` → `AWAITING_APPROVAL` → `CLOSED` |
-| `M / review` | 标准双端分工与交叉审查 | `PROPOSE` (`sol`) → `REVIEW` (`neon`) → `FINALIZE` (`sol`) → `AWAITING_APPROVAL` → `CLOSED` |
+| `M / review` | 标准双端分工与交叉审查 | `PROPOSE`（对端）→ `REVIEW`（主管）→ `FINALIZE`（对端）→ `AWAITING_APPROVAL` → `CLOSED` |
 
-> **人工闭环原则**：Agent 只能通过 `submit_handoff` 推进阶段；任务到达 `AWAITING_APPROVAL` 后，必须由本地开发者检查改动并手动执行 `approve` 关闭任务。
+> 任务到达 `AWAITING_APPROVAL` 后，由本地开发者检查改动并手动执行 `approve` 关闭任务。该命令不会提交或合并代码。
 
 ---
 
@@ -79,10 +79,10 @@ python -m venv ~/.agentrelay/venv
 agentrelay setup --repo /absolute/path/to/your-repo --project-id MYPROJ
 ```
 
-2. **创建任务并查看状态**：
+2. **创建任务并查看状态**（按当前发起端填写 `--from antigravity` 或 `--from codex`）：
 
 ```sh
-agentrelay --profile ~/.agentrelay/profiles/myproj.json init MYPROJ-001 --level M --route review --brief /absolute/path/to/brief.md
+agentrelay --profile ~/.agentrelay/profiles/myproj.json init MYPROJ-001 --level M --route review --from antigravity --brief /absolute/path/to/brief.md
 agentrelay --profile ~/.agentrelay/profiles/myproj.json status MYPROJ-001
 ```
 
@@ -93,10 +93,17 @@ agentrelay --profile ~/.agentrelay/profiles/myproj.json dispatch MYPROJ-001 --dr
 agentrelay --profile ~/.agentrelay/profiles/myproj.json dispatch MYPROJ-001
 ```
 
-4. **代码变更重绑与最终人工审批关闭**：
+4. **核对回执并按需继续**。仅当本次回执为 `outcome=completed` 且 `advanced=true` 时，才按新阶段继续。遇到 `blocked`，先解决阻塞再用新请求重试。遇到 `missing`，先核对日志和工作区。详见[派单指南](docs/dispatch.md)。
+
+如果分支或 `HEAD` 改变，重新绑定并从首阶段重跑。
 
 ```sh
 agentrelay --profile ~/.agentrelay/profiles/myproj.json rebind-head MYPROJ-001
+```
+
+5. **人工审批**。仅在任务进入 `AWAITING_APPROVAL` 且已核验结果后执行。
+
+```sh
 agentrelay --profile ~/.agentrelay/profiles/myproj.json approve MYPROJ-001
 ```
 

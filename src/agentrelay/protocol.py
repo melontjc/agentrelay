@@ -60,8 +60,33 @@ class Task:
     reviewed_sha: str | None
     receipts: dict
     body: str
+    manager: str | None = None
+
+    def has_legacy_blocker(self):
+        """Older workers could advance despite reporting BLOCKED. Check this round only."""
+        if self.status != "AWAITING_APPROVAL":
+            return False
+        first_transition = (ROUTES[self.route] + ("AWAITING_APPROVAL",))[1]
+        body = self.body
+        for request_id, receipt in reversed(self.receipts.items()):
+            if receipt["head_sha"] != self.head_sha:
+                break
+            marker = f" · {receipt['role']} · {request_id}\n\nCommit: `{self.head_sha}`\n\n"
+            body, found, report = body.rpartition(marker)
+            if not found:
+                break
+            if receipt["status"] == "BLOCKED":
+                continue  # This attempt did not advance. A later retry completed the stage.
+            if handoff_outcome(report, "completed") == "blocked":
+                return True
+            if receipt["status"] == first_transition:
+                break
+        return False
 
     def summary(self):
+        last = next(reversed(self.receipts.values()), None)
+        blocked = (last and last["status"] == "BLOCKED" and last["head_sha"] == self.head_sha
+                   and last["role"] == self.owner)
         return {
             "protocol_version": self.protocol_version,
             "project_id": self.project_id,
@@ -69,14 +94,17 @@ class Task:
             "level": self.level,
             "route": self.route,
             "status": self.status,
+            "manager": self.manager,
             "owner": self.owner,
             "branch": self.branch,
             "base_sha": self.base_sha,
             "head_sha": self.head_sha,
             "reviewed_sha": self.reviewed_sha,
             "next_action": (
-                "approve_manually" if self.status == "AWAITING_APPROVAL"
+                "review_legacy_blocker" if self.has_legacy_blocker()
+                else "approve_manually" if self.status == "AWAITING_APPROVAL"
                 else "none" if self.status == "CLOSED"
+                else "resolve_blocker" if blocked
                 else "start_owner_manually"
             ),
         }
@@ -94,6 +122,8 @@ def validate(task: Task):
     stages = ROUTES[task.route]
     if task.status not in stages + TERMINAL:
         raise Rejected("invalid task status")
+    if task.manager is not None and not matches(ROLE, task.manager):
+        raise Rejected("invalid task manager")
     if task.status in TERMINAL:
         if task.owner is not None:
             raise Rejected("terminal task cannot have an owner")
@@ -115,7 +145,7 @@ def validate(task: Task):
             set(receipt) != {"fingerprint", "role", "status", "head_sha"}
             or not matches(SHA256, receipt["fingerprint"])
             or not matches(ROLE, receipt["role"])
-            or receipt["status"] not in stages + ("AWAITING_APPROVAL",)
+            or receipt["status"] not in stages + ("AWAITING_APPROVAL", "BLOCKED")
             or not matches(GIT_SHA, receipt["head_sha"])
         ):
             raise Rejected("invalid handoff receipt")
@@ -127,6 +157,8 @@ def encode(task: Task) -> bytes:
     validate(task)
     meta = asdict(task)
     body = meta.pop("body")
+    if meta.get("manager") is None:
+        meta.pop("manager", None)
     lines = ((f"{key}: {json.dumps(value, ensure_ascii=False, allow_nan=False)}\n")
              for key, value in meta.items())
     encoded = ("---\n" + "".join(lines) + "---\n" + body).encode()
@@ -150,8 +182,13 @@ def decode(data: bytes) -> Task:
             if not separator or key in values:
                 raise Rejected("invalid or duplicate frontmatter field")
             values[key] = json.loads(raw, object_pairs_hook=unique_object)
-        if set(values) != {field.name for field in fields(Task)} - {"body"}:
+        expected = {field.name for field in fields(Task)} - {"body"}
+        required = expected - {"manager"}
+        keys = set(values)
+        if not required.issubset(keys) or not keys.issubset(expected):
             raise Rejected("unexpected or missing task fields")
+        if "manager" in values and not matches(ROLE, values["manager"]):
+            raise Rejected("invalid task manager")
         task = Task(**values, body=body)
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise Rejected("invalid task document encoding") from exc
@@ -163,6 +200,23 @@ def decode(data: bytes) -> Task:
     return task
 
 
-def handoff_fingerprint(role, head_sha, result):
-    value = json.dumps([role, head_sha, result], ensure_ascii=False)
+def handoff_outcome(result, outcome):
+    if outcome not in ("completed", "blocked"):
+        raise Rejected("invalid handoff outcome")
+    # Older clients report a standalone BLOCKED label, sometimes with a negative flag.
+    for line in result.splitlines():
+        key, _, value = line.replace("：", ":").partition(":")
+        if key.strip(" \t*-`").upper() != "BLOCKED":
+            continue
+        if value.strip(" \t*`。.").lower() not in {"false", "no", "0", "否", "无", "未阻塞"}:
+            return "blocked"
+    return outcome
+
+
+def handoff_fingerprint(role, head_sha, result, outcome="completed"):
+    # Keep existing success receipts idempotent across upgrades.
+    parts = [role, head_sha, result]
+    if outcome == "blocked":
+        parts.append(outcome)
+    value = json.dumps(parts, ensure_ascii=False)
     return hashlib.sha256(value.encode()).hexdigest()

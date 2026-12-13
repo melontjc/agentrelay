@@ -8,7 +8,7 @@ import shutil
 
 from ._fs import IS_WINDOWS, is_executable_file, is_reparse_or_symlink
 from .adapters import workspace_config, workspace_instructions
-from .projects import load_profile, revision
+from .projects import default_runner_models, load_profile, revision
 from .protocol import PROJECT_ID, ROLE, Rejected, matches
 
 DEFAULT_CODEX_PATH = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
@@ -153,26 +153,14 @@ def setup_project(
             "kind": "codex",
             "executable": str(codex_exe),
             "timeout_seconds": 300,
-            "models": {
-                "S": {"model": "gpt-6.2-sol", "effort": "medium"},
-                "M": {"model": "gpt-6.2-sol", "effort": "medium"},
-                "L": {"model": "gpt-6.2-sol", "effort": "high"},
-                "medium": {"model": "gpt-6.2-sol", "effort": "medium"},
-                "high": {"model": "gpt-6.2-sol", "effort": "high"},
-            },
+            "models": default_runner_models("codex"),
         }
     if agy_exe is not None:
         runners[reviewer] = {
             "kind": "antigravity",
             "executable": str(agy_exe),
             "timeout_seconds": 300,
-            "models": {
-                "S": {"model": "gemini-4-neon-medium"},
-                "M": {"model": "gemini-4-neon-medium"},
-                "L": {"model": "gemini-4-neon-high"},
-                "medium": {"model": "gemini-4-neon-medium"},
-                "high": {"model": "gemini-4-neon-high"},
-            },
+            "models": default_runner_models("antigravity"),
         }
 
     payload: dict = {

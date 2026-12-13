@@ -79,11 +79,18 @@ print("NOISY_STDERR_TOKEN_DO_NOT_LEAK", file=sys.stderr)
 
 controller = Controller(load_profile(profile_path), role=role)
 controller.fetch_task(task_id)
+outcome = os.environ.get("MOCK_HANDOFF", "completed")
+if outcome == "missing":
+    sys.exit(0)
+if outcome == "unrelated":
+    controller.submit_handoff(task_id, head_sha, "other-request", "Other work")
+    sys.exit(0)
 controller.submit_handoff(
     task_id,
     head_sha,
     request_id,
-    f"Completed stage by {{role}} via {{mode}}.",
+    "Input unavailable" if outcome == "blocked" else f"Completed stage by {{role}} via {{mode}}.",
+    outcome=outcome,
 )
 """
 
@@ -97,6 +104,11 @@ time.sleep(3)
 
 class DispatchTests(unittest.TestCase):
     def setUp(self):
+        env_patch = patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop(DISPATCH_DEPTH_ENV, None)
+
         temporary = tempfile.TemporaryDirectory(prefix="agentrelay-dispatch-")
         self.addCleanup(temporary.cleanup)
         self.temp = Path(temporary.name).resolve()
@@ -179,9 +191,16 @@ class DispatchTests(unittest.TestCase):
     def test_dry_run_builds_official_codex_and_antigravity_commands(self):
         codex_plan = dispatch_task(self.operator, TASK_ID, dry_run=True)
         self.assertTrue(codex_plan["dry_run"])
+        self.assertEqual(codex_plan["manager"], "neon")
+        self.assertEqual(codex_plan["owner"], "sol")
         self.assertEqual(codex_plan["role"], "sol")
         self.assertEqual(codex_plan["runner_kind"], "codex")
+        self.assertEqual(codex_plan["selected_model"], "gpt-6.2-sol (medium)")
         self.assertEqual(codex_plan["command"][:4], [str(self.codex_runner), "exec", "-C", str(self.repo)])
+        self.assertEqual(
+            codex_plan["command"][4:8],
+            ["-m", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"'],
+        )
         self.assertIn('mcp_servers.workflow-mcp.default_tools_approval_mode="approve"', codex_plan["command"])
         self.assertTrue(any("agentrelay.mcp" in arg for arg in codex_plan["command"]))
 
@@ -189,30 +208,54 @@ class DispatchTests(unittest.TestCase):
             TASK_ID, self.task["head_sha"], "prep-1", "Proposal"
         )
         agy_plan = dispatch_task(self.operator, TASK_ID, dry_run=True)
+        self.assertEqual(agy_plan["manager"], "neon")
+        self.assertEqual(agy_plan["owner"], "neon")
         self.assertEqual(agy_plan["role"], "neon")
         self.assertEqual(agy_plan["runner_kind"], "antigravity")
+        self.assertEqual(agy_plan["selected_model"], "gemini-4-neon-medium")
         self.assertEqual(agy_plan["command"][0], str(self.agy_runner))
         self.assertEqual(agy_plan["command"][1], "-p")
         self.assertEqual(agy_plan["command"][3:6], ["--output-format", "json", "--settings"])
         self.assertIn("mcp(workflow-mcp/fetch_task)", agy_plan["command"][6])
+        self.assertEqual(agy_plan["command"][-2:], ["--model", "gemini-4-neon-medium"])
 
     def test_dispatch_prompt_includes_execution_discipline(self):
         plan = dispatch_task(self.operator, TASK_ID, dry_run=True)
         prompt = plan["command"][-1]
-        self.assertIn("sole source of truth", prompt)
-        self.assertIn("strictly sequentially in the foreground", prompt)
-        self.assertIn("at most 2 failed fix attempts", prompt)
-        self.assertIn("BLOCKED", prompt)
+        self.assertIn("fetch_task", prompt)
+        self.assertIn("submit_handoff", prompt)
+        self.assertIn(plan["request_id"], prompt)
+        self.assertIn("outcome='blocked'", prompt)
+        self.assertNotIn("at most 2 failed fix attempts", prompt)
+
+    def test_dispatch_distinguishes_blocked_missing_and_unrelated_receipts(self):
+        for outcome in ("blocked", "missing", "unrelated"):
+            with self.subTest(outcome=outcome), patch.dict(os.environ, {
+                "MOCK_PROFILE_PATH": str(self.profile_path), "MOCK_HANDOFF": outcome,
+            }):
+                reply = dispatch_task(self.operator, TASK_ID)
+                self.assertFalse(reply["advanced"])
+                if outcome == "blocked":
+                    self.assertEqual(reply["outcome"], "blocked")
+                    self.assertEqual(reply["next_action"], "resolve_blocker")
+                    self.assertIn("Input unavailable", reply["summary"])
+                else:
+                    self.assertEqual(reply["outcome"], "missing")
+                    self.assertEqual(reply["summary"], "")
+                self.assertEqual(reply["to_status"], "REVIEW" if outcome == "unrelated" else "PROPOSE")
 
     def test_bidirectional_dispatch_roundtrip_and_log_isolation(self):
         with patch.dict(os.environ, {"MOCK_PROFILE_PATH": str(self.profile_path)}):
             first = dispatch_task(self.operator, TASK_ID)
+            self.assertEqual(first["manager"], "neon")
+            self.assertEqual(first["owner"], "sol")
             self.assertEqual(first["dispatched_role"], "sol")
             self.assertEqual(first["runner_kind"], "codex")
             self.assertEqual(first["from_status"], "PROPOSE")
             self.assertEqual(first["to_status"], "REVIEW")
             self.assertEqual(first["next_owner"], "neon")
             self.assertTrue(first["advanced"])
+            self.assertEqual(first["outcome"], "completed")
             self.assertIn("Completed stage by sol via exec.", first["summary"])
             self.assertNotIn("NOISY_STDOUT_TOKEN_DO_NOT_LEAK", first["summary"])
             self.assertNotIn("NOISY_STDERR_TOKEN_DO_NOT_LEAK", first["summary"])
@@ -222,6 +265,8 @@ class DispatchTests(unittest.TestCase):
             self.assertIn("NOISY_STDERR_TOKEN_DO_NOT_LEAK", first_log)
 
             second = dispatch_task(self.operator, TASK_ID)
+            self.assertEqual(second["manager"], "neon")
+            self.assertEqual(second["owner"], "neon")
             self.assertEqual(second["dispatched_role"], "neon")
             self.assertEqual(second["runner_kind"], "antigravity")
             self.assertEqual(second["from_status"], "REVIEW")
@@ -282,34 +327,27 @@ class DispatchTests(unittest.TestCase):
                 unlock_file(fd)
             os.close(fd)
 
-    def test_workspace_rules_includes_project_triage_and_dispatch(self):
+    def test_workspace_rules_match_the_optional_dispatch_template(self):
         rules = workspace_instructions(self.profile_path, self.profile)
-        self.assertIn("ALPHA", rules)
-        self.assertIn(str(self.profile_path.resolve()), rules)
+        template = Path(SRC_DIR).parent / "examples" / "AGENTS.template.md"
+        expected = template.read_text(encoding="utf-8").replace("<PROJECT_ID>", "ALPHA")
+        self.assertEqual(rules, expected.replace("<PROFILE_PATH>", str(self.profile_path.resolve())))
         self.assertIn("HANDOFF.md", rules)
-        self.assertIn("S 级", rules)
-        self.assertIn("M 级", rules)
-        self.assertIn("L 级", rules)
-        self.assertIn("写交接单", rules)
-        self.assertIn("接手继续", rules)
-        self.assertIn("dispatch <TASK_ID>", rules)
-        self.assertIn("严禁未经用户确认", rules)
-        self.assertIn("派单期间严格静默等待", rules)
-        self.assertIn("主管", rules)
-        self.assertIn("优先派单", rules)
-        self.assertIn("方案确认即含派单授权", rules)
-        self.assertIn("git diff", rules)
+        self.assertIn("approve", rules)
+        self.assertNotIn("静默等待", rules)
+        self.assertNotIn("优先派单", rules)
 
     def test_level_and_tier_model_selection_for_codex_and_antigravity(self):
+        # Even with legacy high entries configured, runtime dispatch is locked to fixed Medium models.
         self.write_profile({
             "sol": {
                 "kind": "codex",
                 "executable": str(self.codex_runner),
                 "timeout_seconds": 30,
                 "models": {
-                    "M": {"model": "gpt-6.2-sol", "effort": "medium"},
+                    "M": {"model": "gpt-6.2-sol", "effort": "high"},
                     "L": {"model": "gpt-6.2-sol", "effort": "high"},
-                    "medium": {"model": "gpt-6.2-sol", "effort": "medium"},
+                    "medium": {"model": "gpt-6.2-sol", "effort": "high"},
                     "high": {"model": "gpt-6.2-sol", "effort": "high"},
                 },
             },
@@ -318,9 +356,9 @@ class DispatchTests(unittest.TestCase):
                 "executable": str(self.agy_runner),
                 "timeout_seconds": 30,
                 "models": {
-                    "M": {"model": "gemini-4-neon-medium"},
+                    "M": {"model": "gemini-4-neon-high"},
                     "L": {"model": "gemini-4-neon-high"},
-                    "medium": {"model": "gemini-4-neon-medium"},
+                    "medium": {"model": "gemini-4-neon-high"},
                     "high": {"model": "gemini-4-neon-high"},
                 },
             },
@@ -333,14 +371,11 @@ class DispatchTests(unittest.TestCase):
             codex_m["command"][4:8],
             ["-m", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"'],
         )
+        codex_med_tier = dispatch_task(operator, TASK_ID, dry_run=True, tier="medium")
+        self.assertEqual(codex_med_tier["selected_model"], "gpt-6.2-sol (medium)")
 
-        codex_h = dispatch_task(operator, TASK_ID, dry_run=True, tier="high")
-        self.assertEqual(codex_h["selected_model"], "gpt-6.2-sol (high)")
-        self.assertEqual(
-            codex_h["command"][4:8],
-            ["-m", "gpt-6.2-sol", "-c", 'model_reasoning_effort="high"'],
-        )
-
+        with self.assertRaises(Rejected):
+            dispatch_task(operator, TASK_ID, dry_run=True, tier="high")
         with self.assertRaises(Rejected):
             dispatch_task(operator, TASK_ID, dry_run=True, tier="invalid")
 
@@ -350,10 +385,11 @@ class DispatchTests(unittest.TestCase):
         agy_m = dispatch_task(operator, TASK_ID, dry_run=True)
         self.assertEqual(agy_m["selected_model"], "gemini-4-neon-medium")
         self.assertEqual(agy_m["command"][-2:], ["--model", "gemini-4-neon-medium"])
+        agy_med_tier = dispatch_task(operator, TASK_ID, dry_run=True, tier="medium")
+        self.assertEqual(agy_med_tier["selected_model"], "gemini-4-neon-medium")
 
-        agy_h = dispatch_task(operator, TASK_ID, dry_run=True, tier="high")
-        self.assertEqual(agy_h["selected_model"], "gemini-4-neon-high")
-        self.assertEqual(agy_h["command"][-2:], ["--model", "gemini-4-neon-high"])
+        with self.assertRaises(Rejected):
+            dispatch_task(operator, TASK_ID, dry_run=True, tier="high")
 
         # Reject invalid model specs in profile.
         for bad_models in (
@@ -379,6 +415,194 @@ class DispatchTests(unittest.TestCase):
             }), encoding="utf-8")
             with self.assertRaises(Rejected):
                 load_profile(bad_path)
+
+    def test_extra_args_anti_override_guard_and_allowed_flags(self):
+        # Allowed existing flags pass
+        self.write_profile({
+            "sol": {
+                "kind": "codex",
+                "executable": str(self.codex_runner),
+                "timeout_seconds": 30,
+                "extra_args": ["--sandbox", "workspace-write", "-c", 'approval_policy="never"'],
+            },
+            "neon": {
+                "kind": "antigravity",
+                "executable": str(self.agy_runner),
+                "timeout_seconds": 30,
+                "extra_args": ["--trust"],
+            },
+        })
+        operator = Controller(load_profile(self.profile_path))
+        codex_plan = dispatch_task(operator, TASK_ID, dry_run=True)
+        self.assertIn("--sandbox", codex_plan["command"])
+        self.assertIn('approval_policy="never"', codex_plan["command"])
+
+        codex_task = operator.initialize("TASK-050", "S", "solo", "Codex manager", initiator="codex")
+        self.assertEqual(codex_task["manager"], "sol")
+        self.assertEqual(codex_task["owner"], "neon")
+        agy_plan = dispatch_task(operator, "TASK-050", dry_run=True)
+        self.assertIn("--trust", agy_plan["command"])
+        self.assertEqual(agy_plan["selected_model"], "gemini-4-neon-medium")
+
+        # Forbidden override attempts are rejected before launching runner
+        forbidden_cases = [
+            ["-m", "gpt-6.2-sol"],
+            ["-mgpt-6.2-sol"],
+            ["--model", "gemini-4-neon-high"],
+            ["--model=gemini-4-neon-high"],
+            ["--effort", "high"],
+            ["--effort=high"],
+            ["-effort=high"],
+            ["--settings", '{"model":"gemini-4-neon-high"}'],
+            ["--reasoning-effort=high"],
+            ["--model-reasoning-effort", "high"],
+            ["--profile", "high"],
+            ["--profile=high"],
+            ["-p", "high"],
+            ["-phigh"],
+            ["-c", 'model_reasoning_effort="high"'],
+            ['-cmodel_reasoning_effort="high"'],
+            ['-c=model="other"'],
+            ["--config", 'model="other"'],
+            ['--config=model_reasoning_effort="high"'],
+            ["--config", "/tmp/override.toml"],
+            ["-c"],
+        ]
+        for bad_args in forbidden_cases:
+            self.write_profile({
+                "sol": {
+                    "kind": "codex",
+                    "executable": str(self.codex_runner),
+                    "timeout_seconds": 30,
+                    "extra_args": bad_args,
+                },
+            })
+            op = Controller(load_profile(self.profile_path))
+            with self.assertRaises(Rejected, msg=f"should reject {bad_args}"):
+                dispatch_task(op, TASK_ID, dry_run=True)
+
+    def test_cli_init_reads_utf8_brief_without_a_second_file(self):
+        message = "修正标注。仅改说明文件。检查链接。"
+        reply = subprocess.run(
+            [sys.executable, "-m", "agentrelay.cli", "--profile", str(self.profile_path),
+             "init", "TASK-200", "--from", "codex", "--level", "S", "--route", "solo", "--brief", "-"],
+            cwd=self.repo, env=dict(os.environ, PYTHONPATH=SRC_DIR),
+            input=message.encode("utf-8-sig"), capture_output=True, check=True,
+        )
+        self.assertEqual(json.loads(reply.stdout)["owner"], "neon")
+        task = Controller(self.profile, "neon").fetch_task("TASK-200")
+        self.assertEqual(task["context"].strip(), message)
+        self.assertFalse((self.repo / "-").exists())
+
+    def test_cli_init_from_and_dispatch_tier_high_rejected(self):
+        brief = self.temp / "brief.md"
+        brief.write_text("CLI init test brief.\n", encoding="utf-8")
+        env = dict(os.environ, PYTHONPATH=SRC_DIR)
+
+        # Missing --from is rejected
+        missing = subprocess.run(
+            [sys.executable, "-m", "agentrelay.cli", "--profile", str(self.profile_path),
+             "init", "TASK-201", "--level", "S", "--route", "solo", "--brief", str(brief)],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(missing.returncode, 0)
+
+        # --from codex sets manager=sol, owner=neon
+        from_codex = subprocess.run(
+            [sys.executable, "-m", "agentrelay.cli", "--profile", str(self.profile_path),
+             "init", "TASK-201", "--level", "M", "--route", "review", "--from", "codex", "--brief", str(brief)],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        codex_summary = json.loads(from_codex.stdout)
+        self.assertEqual(codex_summary["manager"], "sol")
+        self.assertEqual(codex_summary["owner"], "neon")
+
+        # --from antigravity sets manager=neon, owner=sol
+        from_agy = subprocess.run(
+            [sys.executable, "-m", "agentrelay.cli", "--profile", str(self.profile_path),
+             "init", "TASK-202", "--level", "S", "--route", "solo", "--from", "antigravity", "--brief", str(brief)],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        agy_summary = json.loads(from_agy.stdout)
+        self.assertEqual(agy_summary["manager"], "neon")
+        self.assertEqual(agy_summary["owner"], "sol")
+
+        # CLI dispatch --tier high is rejected before launching runner
+        tier_high = subprocess.run(
+            [sys.executable, "-m", "agentrelay.cli", "--profile", str(self.profile_path),
+             "dispatch", "TASK-201", "--tier", "high"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(tier_high.returncode, 0)
+
+        # CLI dispatch --tier medium --dry-run succeeds
+        tier_med = subprocess.run(
+            [sys.executable, "-m", "agentrelay.cli", "--profile", str(self.profile_path),
+             "dispatch", "TASK-201", "--tier", "medium", "--dry-run"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        plan = json.loads(tier_med.stdout)
+        self.assertEqual(plan["manager"], "sol")
+        self.assertEqual(plan["owner"], "neon")
+        self.assertEqual(plan["selected_model"], "gemini-4-neon-medium")
+
+    def test_codex_initiated_dispatch_roundtrip_and_ambiguous_runner_mapping(self):
+        # Codex initiates -> neon proposes, sol reviews, neon finalizes
+        t_codex = self.operator.initialize("TASK-301", "M", "review", "Codex manager flow", initiator="codex")
+        self.assertEqual(t_codex["manager"], "sol")
+        self.assertEqual(t_codex["owner"], "neon")
+        with patch.dict(os.environ, {"MOCK_PROFILE_PATH": str(self.profile_path)}):
+            step1 = dispatch_task(self.operator, "TASK-301")
+            self.assertEqual(step1["manager"], "sol")
+            self.assertEqual(step1["owner"], "neon")
+            self.assertEqual(step1["runner_kind"], "antigravity")
+            self.assertEqual(step1["selected_model"], "gemini-4-neon-medium")
+            self.assertEqual(step1["to_status"], "REVIEW")
+            self.assertEqual(step1["next_owner"], "sol")
+
+            step2 = dispatch_task(self.operator, "TASK-301")
+            self.assertEqual(step2["manager"], "sol")
+            self.assertEqual(step2["owner"], "sol")
+            self.assertEqual(step2["runner_kind"], "codex")
+            self.assertEqual(step2["selected_model"], "gpt-6.2-sol (medium)")
+            self.assertEqual(step2["to_status"], "FINALIZE")
+            self.assertEqual(step2["next_owner"], "neon")
+
+        # Ambiguous runners (both roles bound to codex) must reject initiator mapping
+        amb_path = self.temp / "ambiguous.json"
+        amb_path.write_text(json.dumps({
+            "project_id": "ALPHA",
+            "repository_root": str(self.repo),
+            "task_dir": ".agent-workflow/tasks",
+            "task_id_prefix": "TASK",
+            "roles": {"implementer": "builder", "reviewer": "lead"},
+            "runners": {
+                "builder": {"kind": "codex", "executable": str(self.codex_runner)},
+                "lead": {"kind": "codex", "executable": str(self.codex_runner)},
+            },
+        }), encoding="utf-8")
+        amb_profile = load_profile(amb_path)
+        with self.assertRaises(Rejected):
+            amb_profile.role_for_client("codex")
+        with self.assertRaises(Rejected):
+            amb_profile.role_for_client("antigravity")
+
+        # Swapped custom role names mapped uniquely via runner.kind
+        swap_path = self.temp / "swapped.json"
+        swap_path.write_text(json.dumps({
+            "project_id": "ALPHA",
+            "repository_root": str(self.repo),
+            "task_dir": ".agent-workflow/tasks",
+            "task_id_prefix": "TASK",
+            "roles": {"implementer": "builder", "reviewer": "lead"},
+            "runners": {
+                "builder": {"kind": "antigravity", "executable": str(self.agy_runner)},
+                "lead": {"kind": "codex", "executable": str(self.codex_runner)},
+            },
+        }), encoding="utf-8")
+        swap_profile = load_profile(swap_path)
+        self.assertEqual(swap_profile.role_for_client("codex"), "lead")
+        self.assertEqual(swap_profile.role_for_client("antigravity"), "builder")
 
 
 if __name__ == "__main__":

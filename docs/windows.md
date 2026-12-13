@@ -52,8 +52,8 @@ Copy-Item "C:\path\to\AgentRelay\skills\agentrelay-setup\SKILL.md" "$skillDir\SK
 # 一键接入本地 Git 仓库
 agentrelay setup --repo "C:\path\to\your-repo" --project-id DEMO
 
-# 创建任务并预检派单命令
-agentrelay --profile "$env:USERPROFILE\.agentrelay\profiles\demo.json" init DEMO-001 --level M --route review --brief .\brief.md
+# 创建任务并预检派单命令（按当前发起端填写 --from antigravity 或 --from codex）
+agentrelay --profile "$env:USERPROFILE\.agentrelay\profiles\demo.json" init DEMO-001 --level M --route review --from antigravity --brief .\brief.md
 agentrelay --profile "$env:USERPROFILE\.agentrelay\profiles\demo.json" dispatch DEMO-001 --dry-run
 ```
 

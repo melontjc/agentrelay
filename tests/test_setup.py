@@ -69,18 +69,35 @@ class SetupProjectTests(unittest.TestCase):
         self.assertTrue((self.repo / ".codex" / "config.toml").is_file())
         self.assertTrue((self.repo / ".agents" / "mcp_config.json").is_file())
         agents_text = (self.repo / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("# AgentRelay 协作规则（LL）", agents_text)
+        self.assertTrue(agents_text.startswith("# AgentRelay 协作规则（LL）"))
         self.assertIn(str(self.profile_out), agents_text)
+        self.assertIn("--from antigravity", agents_text)
+        self.assertIn("--from codex", agents_text)
+        self.assertIn("自主执行", agents_text)
+        self.assertIn("按需协作", agents_text)
+        self.assertIn("质量与安全", agents_text)
+        self.assertNotIn("Dispatch-First", agents_text)
+
+        raw_profile = json.loads(self.profile_out.read_text(encoding="utf-8"))
+        for role_name in ("sol", "neon"):
+            models_cfg = raw_profile["runners"][role_name]["models"]
+            self.assertEqual(set(models_cfg.keys()), {"S", "M", "L", "medium"})
+            self.assertNotIn("high", models_cfg)
 
         profile = load_profile(self.profile_out)
         self.assertEqual(profile.runner_for("sol").executable, self.codex)
         self.assertEqual(profile.runner_for("neon").executable, self.agy)
         self.assertEqual(profile.runner_for("sol").model_for("M").label(), "gpt-6.2-sol (medium)")
-        self.assertEqual(profile.runner_for("sol").model_for("L").label(), "gpt-6.2-sol (high)")
+        self.assertEqual(profile.runner_for("sol").model_for("L").label(), "gpt-6.2-sol (medium)")
         self.assertEqual(profile.runner_for("neon").model_for("M").label(), "gemini-4-neon-medium")
-        self.assertEqual(profile.runner_for("neon").model_for("L").label(), "gemini-4-neon-high")
+        self.assertEqual(profile.runner_for("neon").model_for("L").label(), "gemini-4-neon-medium")
+        with self.assertRaises(Rejected):
+            profile.runner_for("sol").model_for("M", tier="high")
+        with self.assertRaises(Rejected):
+            profile.runner_for("neon").model_for("M", tier="high")
         task = Controller(profile).initialize("LL-001", "M", "review", "Synthetic onboarding test.")
         self.assertEqual(task["status"], "PROPOSE")
+        self.assertEqual(task["manager"], "neon")
         self.assertEqual(task["owner"], "sol")
 
     def test_setup_preserves_existing_agents_md_and_refuses_overwrite_without_force(self):

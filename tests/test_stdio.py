@@ -58,6 +58,14 @@ class StdioHandoffTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(trigger.isError)
                 self.assertEqual(task_file.read_bytes(), before)
 
+                held = await call(sol, "submit_handoff", {
+                    "task_id": TASK_ID, "head_sha": task["head_sha"], "request_id": "hold",
+                    "result": "Missing input", "outcome": "blocked",
+                })
+                self.assertEqual(held["status"], "PROPOSE")
+                self.assertEqual(held["outcome"], "blocked")
+                self.assertEqual(held["owner"], "sol")
+
                 for session, expected, request, result, previous in (
                     (sol, "REVIEW", "s1", "proposal", "Synthetic stdio brief"),
                     (neon, "FINALIZE", "n1", "counterexample", "proposal"),
