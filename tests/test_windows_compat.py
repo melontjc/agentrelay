@@ -148,6 +148,39 @@ class WindowsCompatTests(unittest.TestCase):
             candidates = setup_project._default_agy_candidates()
         self.assertIn(Path(r"C:\Users\Tester\AppData\Local") / "agy" / "bin" / "agy.exe", candidates)
 
+    def test_windows_discuss_co_lead_command_preserves_shim_unwrap_and_read_only(self):
+        from agentrelay.dispatch import build_command
+        from agentrelay.projects import ModelSpec, Runner
+
+        with tempfile.TemporaryDirectory(prefix="agentrelay-win-astra-") as temp:
+            root = Path(temp).resolve()
+            npm_dir = root / "npm"
+            npm_dir.mkdir()
+            node_exe = npm_dir / "node.exe"
+            node_exe.write_text("node", encoding="utf-8")
+            entry_js = npm_dir / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+            entry_js.parent.mkdir(parents=True)
+            entry_js.write_text("console.log('ok');", encoding="utf-8")
+            shim = npm_dir / "codex.cmd"
+            shim.write_text('@"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', encoding="utf-8")
+
+            profile = load_profile(fixture(root, "ALPHA"))
+            runner = Runner("codex", shim)
+            spec = ModelSpec("gpt-6.2-astra", "medium")
+            with patch("agentrelay.dispatch.IS_WINDOWS", True):
+                cmd = build_command(profile, runner, "Review plan", spec, role="astra", status="DISCUSS_CO_LEAD")
+
+            self.assertEqual(cmd[:2], [str(node_exe), str(entry_js)])
+            self.assertIn("-m", cmd)
+            self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6.2-astra")
+            self.assertIn('model_reasoning_effort="medium"', cmd)
+            self.assertIn("-s", cmd)
+            self.assertEqual(cmd[cmd.index("-s") + 1], "read-only")
+            self.assertIn('mcp_servers.workflow-mcp.default_tools_approval_mode="approve"', cmd)
+            mcp_args = [arg for arg in cmd if arg.startswith("mcp_servers.workflow-mcp.args=")]
+            self.assertEqual(len(mcp_args), 1)
+            self.assertIn('"--role", "astra"', mcp_args[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,10 +35,16 @@ def main():
         return controller.fetch_task(task_id)
 
     @app.tool()
-    def submit_handoff(task_id: str, head_sha: str, request_id: str, result: str,
-                       outcome: Literal["completed", "blocked"] = "completed") -> dict:
-        """Report the result. Use outcome='blocked' to keep this stage open for another attempt."""
-        return controller.submit_handoff(task_id, head_sha, request_id, result, outcome=outcome)
+    def submit_handoff(
+        task_id: str,
+        head_sha: str,
+        request_id: str,
+        result: str,
+        decision: str | None = None,
+        outcome: Literal["completed", "blocked"] = "completed",
+    ) -> dict:
+        """Report the result. Use outcome='blocked' to keep this stage open; in DISCUSS_CO_LEAD pass decision='agree' or 'revise'."""
+        return controller.submit_handoff(task_id, head_sha, request_id, result, decision=decision, outcome=outcome)
 
     app.run(transport="stdio")
 

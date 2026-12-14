@@ -9,7 +9,18 @@ import re
 import subprocess
 
 from ._fs import is_executable_file, is_reparse_or_symlink, verify_root_identity
-from .protocol import GIT_SHA, PROJECT_ID, ROLE, STAGE_ROLE, Rejected, matches, unique_object
+from .protocol import (
+    DEFAULT_DISCUSSION_ROUNDS,
+    GIT_SHA,
+    MAX_DISCUSSION_ROUNDS,
+    MIN_DISCUSSION_ROUNDS,
+    PROJECT_ID,
+    ROLE,
+    STAGE_ROLE,
+    Rejected,
+    matches,
+    unique_object,
+)
 
 MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ALLOWED_MODEL_KEYS = {"S", "M", "L", "default", "medium", "high"}
@@ -36,17 +47,21 @@ FIXED_RUNNER_MODELS: dict[str, ModelSpec] = {
     "codex": ModelSpec("gpt-6.2-sol", "medium"),
     "antigravity": ModelSpec("gemini-4-neon-medium"),
 }
+CO_LEAD_FIXED_MODEL = ModelSpec("gpt-6.2-astra", "medium")
 
 
-def fixed_model_for_kind(kind: str) -> ModelSpec:
+def fixed_model_for_kind(kind: str, *, co_lead: bool = False) -> ModelSpec:
     if kind not in FIXED_RUNNER_MODELS:
         raise Rejected("unsupported runner kind")
+    if co_lead and kind == "codex":
+        return CO_LEAD_FIXED_MODEL
     return FIXED_RUNNER_MODELS[kind]
 
 
-def default_runner_models(kind: str) -> dict[str, dict[str, str]]:
-    spec = fixed_model_for_kind(kind)
-    return {key: spec.to_config() for key in ("S", "M", "L", "medium")}
+def default_runner_models(kind: str, *, co_lead: bool = False) -> dict[str, dict[str, str]]:
+    spec = fixed_model_for_kind(kind, co_lead=co_lead)
+    keys = ("L", "default", "medium") if co_lead else ("S", "M", "L", "medium")
+    return {key: spec.to_config() for key in keys}
 
 
 @dataclass(frozen=True)
@@ -56,11 +71,12 @@ class Runner:
     extra_args: tuple[str, ...] = ()
     timeout_seconds: int = 300
     models: tuple[tuple[str, ModelSpec], ...] = ()
+    is_co_lead: bool = False
 
     def model_for(self, level: str, *, tier: str | None = None) -> ModelSpec:
         if tier is not None and tier != "medium":
             raise Rejected(f"unsupported model tier {tier!r}; only 'medium' is allowed")
-        return fixed_model_for_kind(self.kind)
+        return fixed_model_for_kind(self.kind, co_lead=self.is_co_lead)
 
 
 @dataclass(frozen=True)
@@ -74,6 +90,17 @@ class Profile:
     root_identity: tuple[int, int]
     runners: tuple[tuple[str, Runner], ...] = ()
     profile_path: Path | None = None
+    co_lead: str | None = None
+    max_discussion_rounds: int = DEFAULT_DISCUSSION_ROUNDS
+
+    def configured_roles(self) -> tuple[str, ...]:
+        roles = [self.implementer, self.reviewer]
+        if self.co_lead is not None:
+            roles.append(self.co_lead)
+        return tuple(roles)
+
+    def is_primary_role(self, role: str) -> bool:
+        return role in (self.implementer, self.reviewer)
 
     def peer_role(self, role: str) -> str:
         if role == self.implementer:
@@ -85,27 +112,32 @@ class Profile:
     def role_for_client(self, client: str) -> str:
         if client not in CLIENTS:
             raise Rejected(f"unsupported initiator client {client!r}")
-        matched = [role for role, runner in self.runners if runner.kind == client]
+        primary = (self.implementer, self.reviewer)
+        matched = [role for role, runner in self.runners if role in primary and runner.kind == client]
         if len(matched) > 1:
             raise Rejected(f"ambiguous runner mapping for client {client!r}")
         if len(matched) == 1:
             return matched[0]
         fallback = self.implementer if client == "codex" else self.reviewer
-        bound_other = {role for role, runner in self.runners if runner.kind != client}
+        bound_other = {role for role, runner in self.runners if role in primary and runner.kind != client}
         if len(bound_other) > 1 or fallback in bound_other:
             raise Rejected(f"ambiguous runner mapping for client {client!r}")
         return fallback
 
     def stage_owner(self, stage: str, *, manager: str | None = None) -> str:
         slot = STAGE_ROLE[stage]
+        if slot == "co_lead":
+            if self.co_lead is None:
+                raise Rejected("co_lead role is not configured for this project")
+            return self.co_lead
         if manager is None:
             return getattr(self, slot)
-        if not self.accepts_role(manager):
+        if not self.is_primary_role(manager):
             raise Rejected("task manager is not configured for this project")
         return manager if slot == "reviewer" else self.peer_role(manager)
 
     def accepts_role(self, role):
-        return role in (self.implementer, self.reviewer)
+        return role in self.configured_roles()
 
     def runner_for(self, role: str) -> Runner:
         for name, runner in self.runners:
@@ -136,7 +168,7 @@ def _parse_models(raw) -> tuple[tuple[str, ModelSpec], ...]:
     return tuple(parsed)
 
 
-def _parse_runners(raw, valid_roles) -> tuple[tuple[str, Runner], ...]:
+def _parse_runners(raw, valid_roles, *, co_lead: str | None = None) -> tuple[tuple[str, Runner], ...]:
     if not isinstance(raw, dict):
         raise Rejected("invalid project runners configuration")
     parsed = []
@@ -176,7 +208,7 @@ def _parse_runners(raw, valid_roles) -> tuple[tuple[str, Runner], ...]:
             raise Rejected("runner timeout_seconds must be between 1 and 1800")
 
         models = _parse_models(spec["models"]) if "models" in spec else ()
-        parsed.append((role, Runner(kind, resolved, tuple(raw_args), timeout, models)))
+        parsed.append((role, Runner(kind, resolved, tuple(raw_args), timeout, models, is_co_lead=(co_lead is not None and role == co_lead))))
     return tuple(parsed)
 
 
@@ -186,7 +218,7 @@ def load_profile(path: Path) -> Profile:
     except (OSError, ValueError, RecursionError) as exc:
         raise Rejected("could not load project profile") from exc
     required = {"project_id", "repository_root", "task_dir", "task_id_prefix", "roles"}
-    optional = {"runners"}
+    optional = {"runners", "max_discussion_rounds"}
     if not isinstance(values, dict):
         raise Rejected("unexpected or missing project profile fields")
     keys = set(values)
@@ -218,13 +250,38 @@ def load_profile(path: Path) -> Profile:
     if PurePosixPath(task_dir).is_absolute() or any(part.casefold() in ("", ".", "..", ".git") for part in parts):
         raise Rejected("task directory must stay inside the project")
     roles = values["roles"]
-    if not isinstance(roles, dict) or set(roles) != {"implementer", "reviewer"}:
+    if (
+        not isinstance(roles, dict)
+        or not {"implementer", "reviewer"}.issubset(roles)
+        or not set(roles).issubset({"implementer", "reviewer", "co_lead"})
+    ):
         raise Rejected("invalid project roles")
-    if not all(matches(ROLE, name) for name in roles.values()) or roles["implementer"] == roles["reviewer"]:
+    role_values = list(roles.values())
+    if not all(matches(ROLE, name) for name in role_values) or len(role_values) != len(set(role_values)):
         raise Rejected("project roles must be distinct valid identifiers")
-    runners = _parse_runners(values["runners"], tuple(roles.values())) if "runners" in values else ()
-    return Profile(project_id, root, parts, prefix, roles["implementer"], roles["reviewer"],
-                   (token.st_dev, token.st_ino), runners, profile_path=path.resolve())
+    max_rounds = values.get("max_discussion_rounds", DEFAULT_DISCUSSION_ROUNDS)
+    if (
+        isinstance(max_rounds, bool)
+        or not isinstance(max_rounds, int)
+        or not (MIN_DISCUSSION_ROUNDS <= max_rounds <= MAX_DISCUSSION_ROUNDS)
+    ):
+        raise Rejected(
+            f"max_discussion_rounds must be an integer between {MIN_DISCUSSION_ROUNDS} and {MAX_DISCUSSION_ROUNDS}"
+        )
+    runners = _parse_runners(values["runners"], tuple(role_values), co_lead=roles.get("co_lead")) if "runners" in values else ()
+    return Profile(
+        project_id,
+        root,
+        parts,
+        prefix,
+        roles["implementer"],
+        roles["reviewer"],
+        (token.st_dev, token.st_ino),
+        runners,
+        profile_path=path.resolve(),
+        co_lead=roles.get("co_lead"),
+        max_discussion_rounds=max_rounds,
+    )
 
 
 def _git(profile: Profile, *args):

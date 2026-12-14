@@ -27,6 +27,6 @@ description: >-
      - **Windows (PowerShell)**：`& "$env:USERPROFILE\.agentrelay\venv\Scripts\agentrelay.exe" setup --repo "<REPO_ROOT>" --project-id "<PROJECT_ID>"`
 
 4. **汇报结果与生效提示**
-   - 用通俗的话告诉用户已生成/更新了哪些文件（项目配置文件、`.codex/config.toml`、`.agents/mcp_config.json`、`AGENTS.md`）。
+   - 用通俗的话告诉用户已生成/更新了哪些文件（项目配置文件、`.codex/config.toml`、`.agents/mcp_config.json`、`AGENTS.md`），并说明已默认配置 `astra`（`gpt-6.2-astra`）作为 L 级任务的联合技术主管（`co_lead`，默认讨论上限 3 轮）。
    - 说明日常工作可以直接完成。按需派单时，发起端用 `--from antigravity` 或 `--from codex` 指明身份，负责核验结果。双方保留各自的配置。
    - 如果当前会话还没有加载 MCP 工具，提示用户在新会话中使用。

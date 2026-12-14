@@ -55,7 +55,7 @@ class SetupProjectTests(unittest.TestCase):
             agy_bin=self.agy,
         )
         self.assertEqual(result["project_id"], "LL")
-        self.assertEqual(result["detected_runners"], ["neon", "sol"])
+        self.assertEqual(result["detected_runners"], ["astra", "neon", "sol"])
         self.assertEqual(
             result["files"],
             {
@@ -83,22 +83,33 @@ class SetupProjectTests(unittest.TestCase):
             models_cfg = raw_profile["runners"][role_name]["models"]
             self.assertEqual(set(models_cfg.keys()), {"S", "M", "L", "medium"})
             self.assertNotIn("high", models_cfg)
+        astra_models = raw_profile["runners"]["astra"]["models"]
+        self.assertEqual(set(astra_models.keys()), {"L", "default", "medium"})
+        self.assertNotIn("high", astra_models)
 
         profile = load_profile(self.profile_out)
+        self.assertEqual(profile.co_lead, "astra")
+        self.assertEqual(profile.max_discussion_rounds, 3)
         self.assertEqual(profile.runner_for("sol").executable, self.codex)
+        self.assertEqual(profile.runner_for("astra").executable, self.codex)
         self.assertEqual(profile.runner_for("neon").executable, self.agy)
         self.assertEqual(profile.runner_for("sol").model_for("M").label(), "gpt-6.2-sol (medium)")
         self.assertEqual(profile.runner_for("sol").model_for("L").label(), "gpt-6.2-sol (medium)")
+        self.assertEqual(profile.runner_for("astra").model_for("L").label(), "gpt-6.2-astra (medium)")
         self.assertEqual(profile.runner_for("neon").model_for("M").label(), "gemini-4-neon-medium")
         self.assertEqual(profile.runner_for("neon").model_for("L").label(), "gemini-4-neon-medium")
-        with self.assertRaises(Rejected):
-            profile.runner_for("sol").model_for("M", tier="high")
-        with self.assertRaises(Rejected):
-            profile.runner_for("neon").model_for("M", tier="high")
+        for role_name in ("sol", "neon", "astra"):
+            with self.assertRaises(Rejected):
+                profile.runner_for(role_name).model_for("M", tier="high")
         task = Controller(profile).initialize("LL-001", "M", "review", "Synthetic onboarding test.")
         self.assertEqual(task["status"], "PROPOSE")
         self.assertEqual(task["manager"], "neon")
         self.assertEqual(task["owner"], "sol")
+        discuss_task = Controller(profile).initialize("LL-002", "L", "discuss", "High-risk onboarding test.")
+        self.assertEqual(discuss_task["status"], "DISCUSS_LEAD")
+        self.assertEqual(discuss_task["owner"], "neon")
+        self.assertEqual(discuss_task["discussion_round"], 1)
+        self.assertEqual(discuss_task["max_discussion_rounds"], 3)
 
     def test_setup_preserves_existing_agents_md_and_refuses_overwrite_without_force(self):
         agents_md = self.repo / "AGENTS.md"

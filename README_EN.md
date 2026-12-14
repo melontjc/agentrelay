@@ -14,7 +14,8 @@ AgentRelay gives **OpenAI Codex** and **Google Antigravity (`agy`)** a single, a
 - **On-Demand Bidirectional Dispatch**
   - Handle routine work locally. Dispatch within the authorized scope when a second client can help with implementation or review.
   - The initiating client (`--from antigravity` or `--from codex`) owns planning, dispatch, and review. The peer implements the task. Both keep their existing configurations.
-  - Each `dispatch` invokes the current owner's official CLI for one stage using a **Medium-tier** model.
+  - For Level-L high-risk tasks (`L / discuss`), pairs the manager with an equal-status co-lead (`astra` / `gpt-6.2-astra`) in a read-only sandbox for bounded plan discussion and co-signing before dispatching implementation.
+  - Each `dispatch` invokes the current owner's official CLI for one stage using a **Medium-tier** model (`gpt-6.2-sol (medium)` / `gemini-4-neon-medium` for primary roles; `gpt-6.2-astra (medium)` for `co_lead`).
   - Enforces anti-recursion (`AGENTRELAY_DISPATCH_DEPTH=1`), per-task exclusive dispatch file locks, isolated log capture (`.agent-workflow/logs/`), and timeout process-tree cleanup.
 - **Least-Privilege Scoped MCP**: Non-interactive dispatch scopes CLI permissions strictly to `workflow-mcp` (`fetch_task` and `submit_handoff`) without modifying global user configs or trusting arbitrary repos.
 - **Native Cross-Platform Support**: Runs natively on **macOS, Linux, and Windows** (no WSL2 required), with Win32 `LockFileEx` file locking, automatic npm `.cmd` shim unwrapping to `node.exe`, CRLF/LF normalization, and stdio-safe Git subprocess execution.
@@ -29,6 +30,7 @@ AgentRelay gives **OpenAI Codex** and **Google Antigravity (`agy`)** a single, a
 | `S / solo` | Small single-owner task | `IMPLEMENT` → `AWAITING_APPROVAL` → `CLOSED` |
 | `M / solo` | Standard single-owner flow | `IMPLEMENT` → `AWAITING_APPROVAL` → `CLOSED` |
 | `M / review` | Proposal, cross-review, and finalization | `PROPOSE` (worker) → `REVIEW` (manager) → `FINALIZE` (worker) → `AWAITING_APPROVAL` → `CLOSED` |
+| `L / discuss` | High-risk co-lead plan discussion & co-sign | `DISCUSS_LEAD` (manager) ↔ `DISCUSS_CO_LEAD` (`astra`, 1–5 rounds, default 3; deadlock escalates to `AWAITING_DECISION` for `resolve-discussion`) → `PLAN_HANDOFF` (manager) → `IMPLEMENT` (worker) → `REVIEW` (manager) → `AWAITING_APPROVAL` → `CLOSED` |
 
 > Once a task reaches `AWAITING_APPROVAL`, the local operator reviews the changes and runs `approve` to close it. This command does not commit or merge code.
 
@@ -94,9 +96,10 @@ agentrelay --profile ~/.agentrelay/profiles/myproj.json dispatch MYPROJ-001
 
 4. **Check the receipt**. Continue to the next stage only when this request returns `outcome=completed` and `advanced=true`. For `blocked`, resolve the issue and retry with a new request. For `missing`, inspect the log and working tree first. See the [dispatch guide](docs/dispatch.md).
 
-If the branch or `HEAD` changes, rebind and restart from the first stage.
+If a Level-L discussion hits the round limit (`AWAITING_DECISION`), resolve it first; if the branch or `HEAD` changes, rebind and restart from the first stage:
 
 ```sh
+agentrelay --profile ~/.agentrelay/profiles/myproj.json resolve-discussion MYPROJ-001 --note "Adopt option B"
 agentrelay --profile ~/.agentrelay/profiles/myproj.json rebind-head MYPROJ-001
 ```
 

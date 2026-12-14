@@ -14,8 +14,10 @@
   "task_id_prefix": "DEMO",
   "roles": {
     "implementer": "sol",
-    "reviewer": "neon"
+    "reviewer": "neon",
+    "co_lead": "astra"
   },
+  "max_discussion_rounds": 3,
   "runners": {
     "sol": {
       "kind": "codex",
@@ -27,6 +29,17 @@
         "M": {"model": "gpt-6.2-sol", "effort": "medium"},
         "L": {"model": "gpt-6.2-sol", "effort": "medium"},
         "medium": {"model": "gpt-6.2-sol", "effort": "medium"}
+      }
+    },
+    "astra": {
+      "kind": "codex",
+      "executable": "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+      "extra_args": [],
+      "timeout_seconds": 300,
+      "models": {
+        "L": {"model": "gpt-6.2-astra", "effort": "medium"},
+        "default": {"model": "gpt-6.2-astra", "effort": "medium"},
+        "medium": {"model": "gpt-6.2-astra", "effort": "medium"}
       }
     },
     "neon": {
@@ -73,7 +86,13 @@ agentrelay --profile /absolute/path/to/profile.json workspace-rules
 agentrelay --profile /absolute/path/to/profile.json dispatch DEMO-001
 ```
 
-可用 `--dry-run` 预检角色与命令，或用 `--timeout` 覆盖单次超时秒数。运行时固定使用 Medium 档（Codex 为 `gpt-6.2-sol`，推理强度为 `medium`，Antigravity 为 `gemini-4-neon-medium`）。允许 `--tier medium`，拒绝 `--tier high` 和通过 `extra_args` 覆写模型、推理强度或配置的尝试。
+可用 `--dry-run` 预检角色与命令，或用 `--timeout` 覆盖单次超时秒数。运行时固定使用 Medium 档（主角色 Codex 为 `gpt-6.2-sol (medium)`、Antigravity 为 `gemini-4-neon-medium`；`co_lead` 为 `gpt-6.2-astra (medium)`）。允许 `--tier medium`，拒绝 `--tier high` 和通过 `extra_args` 覆写模型、推理强度或配置的尝试。
+
+## L 级双主管方案讨论隔离
+
+当任务处于 `L / discuss` 阶段派发 `astra`（`gpt-6.2-astra (medium)`）时，`dispatch` 会自动：
+1. 为 `codex exec` 注入 `-s read-only`，确保方案讨论阶段绝不修改工作区文件；
+2. 通过 `-c mcp_servers.workflow-mcp.args=...` 将 `workflow-mcp` 的 `--role` 临时绑定为 `astra`（无需改动 `.codex/config.toml` 默认的 `sol` 身份）。
 
 ## 核对派单结果
 
@@ -85,7 +104,7 @@ agentrelay --profile /absolute/path/to/profile.json dispatch DEMO-001
 | `blocked` | 执行方报告阻塞，保留当前阶段 | 处理阻塞后重新派单，使用新的 `request_id` |
 | `missing` | 未收到本次请求的回执 | 查看日志、任务记录与工作区，确认原进程已停止后再决定是否重试 |
 
-任务进入 `AWAITING_APPROVAL` 或 `CLOSED` 后，`dispatch` 拒绝继续派单。只有本地操作者可在核验结果后执行 `approve` 关闭待批任务。关闭任务不会提交或合并代码。
+任务进入 `AWAITING_DECISION`、`AWAITING_APPROVAL` 或 `CLOSED` 后，`dispatch` 拒绝继续派单：`AWAITING_DECISION` 需由操作者运行 `resolve-discussion` 裁决后才能进入 `PLAN_HANDOFF`，只有本地操作者可在核验结果后执行 `approve` 关闭待批任务。关闭任务不会提交或合并代码。
 
 ## 安全护栏
 
